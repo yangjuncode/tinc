@@ -1,6 +1,6 @@
 # tinc 多路径传输方案：TCP 打洞 + 数据通道 + WebSocket + UDP/TCP 自适应并发
 
-> 状态：设计稿 v4.5
+> 状态：设计稿 v4.6
 > 适用代码基线：tinc 1.1（`PROT_MAJOR 17` / `PROT_MINOR 7`），分支 `tcp`
 > 需求来源：多个站点 UDP 被 QoS 限速到约 100 KB/s 且丢包严重，现有 tinc 只要 UDP 通了就一直走 UDP，整体体验很差。
 
@@ -50,7 +50,7 @@ if(type == SPTPS_HANDSHAKE || tcponly || (!direct && !relay_supported)
 
 1. **P1：独立数据通道（`TDC1`）+ TCP 打洞 + `PreferTCP`**：建立与 meta 分离、自带队列上限的数据通道（支持直连与可信中心 Trunk 中继）；NAT 后节点通过简单 TCP 打洞直连，打不通时走经中心节点的中继 Trunk；UDP 被限速的节点对通过 `PreferTCP = yes` 立即改走 TCP。
 2. **P2：事件驱动传输层 + WebSocket/TLS**：meta 连接与数据通道均可跑在 `ws://`/`wss://` 上，支持同端口嗅探、nginx/Caddy 反代、CDN 与 HTTP 代理，用于穿透防火墙与伪装。
-3. **P3：UDP + TCP 自适应加权并发**：通过路径固定单向探测测量真实丢包/RTT 与吞吐，UDP 被限速时自动将超出部分溢出到数据通道。
+3. **P3：UDP + TCP 测量与自适应加权并发（分拆放行）**：P3 测量原型通过路径固定单向探测测量丢包/RTT/吞吐；正式跨路径并发调度在 replay-window 协商、反馈关联与 bitmap 安全迁移定义完成前不启用。
 4. **P4：增强优化**：多条并行流（按 NAT 类型区分）、CDN 适配、可选接收端重排缓冲与 FEC。
 5. **向后兼容与跨平台**：与原版 tinc 1.1 互通；覆盖 Linux、Windows、macOS/BSD、Android、OpenWrt。
 
@@ -120,7 +120,7 @@ bool send_sptps_record_ctx(node_t *to, uint8_t type, const void *data, uint16_t 
 3. `send_sptps_record_ctx()` 检查静态作用域上下文是否已占用；若已占用，记录内部编程错误并返回 `false`（不得覆盖外层上下文，也不得在发布构建中仅依赖 `assert`）。否则写入 `current_send_ctx = *ctx; has_send_ctx = true;`，同步调用 `sptps_send_record()`，并在统一清理路径恢复 `has_send_ctx = false`。该作用域只允许同步、不可重入地调用；当前事件循环及 SPTPS 回调不得在该调用栈内再次调用 `send_sptps_record_ctx()`。未通过此入口的既有调用保持 `ctx == NULL`；未来若引入可重入回调或异步发送，必须改为显式上下文传递/栈，而不能继续使用单一静态槽；
 4. `send_sptps_data()` 读取 `ctx = has_send_ctx ? &current_send_ctx : NULL`：
    - `type == SPTPS_HANDSHAKE`：始终走现有握手路径（不受 `ctx` 影响）；
-   - `ctx && ctx->mode == SEND_MODE_FORCE_META_TCP`：此处 `len` 是 **SPTPS 加密后**的数据报长度；断言 `len - SPTPS_DATAGRAM_OVERHEAD <= 1200`（即明文控制载荷 ≤1200B，线上密文 ≤1221B），base64 编码后走 `send_request(to->nexthop->connection, "%d %s %s %d %s", REQ_KEY, from->name, to->name, SPTPS_CTRL, b64)`；
+   - `ctx && ctx->mode == SEND_MODE_FORCE_META_TCP`：此处 `len` 是 **SPTPS 加密后**的数据报长度；校验 `len >= SPTPS_DATAGRAM_OVERHEAD` 且 `len - SPTPS_DATAGRAM_OVERHEAD <= 1200`，随后 base64 编码；在调用 `send_request()` 前用 checked formatter 校验完整 `REQ_KEY <from> <to> 200 <base64>\n\0` 长度 `< MAXBUFSIZE`，超限返回明确错误、不截断、不入队（详 §4.4.2）；
    - `ctx && ctx->mode == SEND_MODE_PIN_PATH`：调用统一 `mp_path_send(to, ctx->pinned_path_id, type, data, len, ctx->is_ping)`，经本地 path table 对应 Adapter 发送，绝不进入权重调度；Adapter 负责 UDP direct/relay、TDC1 等封装；仅在底层成功接受发送时若 `ctx->is_ping` 才递增该本地路径 `tx_probe`；
    - 其他（`SEND_MODE_NORMAL` 或中继帧 `ctx == NULL`）：进入 P1 `PreferTCP`/DC 分发或 P3 `mp_send()`。
 
@@ -146,6 +146,7 @@ typedef struct recv_ctx_t {
     int                   udp_socket;   /* 到达的本地 socket/family，用于正确回发 */
     struct datachannel_t *dc;           /* 到达的 DC，仅 DC 有效 */
     node_t               *relay_peer;   /* 直接 UDP 中继 peer；非 relay 为 NULL */
+    connection_t          *meta_connection; /* ARRIVAL_META 时对应的真实连接 */
     const node_id_t      *to_id;        /* 外层已校验/恢复的目标 ID，relay/DC 可用 */
     const node_id_t      *from_id;      /* 外层已校验/恢复的来源 ID，relay/DC 可用 */
     uint16_t              wire_bytes;   /* 交给 SPTPS 的密文长度，不含外层封装，用于 rx_bytes */
@@ -154,23 +155,37 @@ typedef struct recv_ctx_t {
 typedef struct reverse_path_t {
     arrival_kind_t kind;
     rx_envelope_t envelope;             /* 发送适配器必须重建匹配的外层封装 */
-    uint8_t path_id;                    /* 本地出向路径 ID，与远端 ping.path_id 无关 */
+    uint64_t transport_generation;      /* fd/DC 关闭重建时递增，阻止 stale handle */
     union {
         struct { int socket; sockaddr_t peer; } udp;
+        struct { node_t *relay_peer; node_t *final_peer; } udp_relay;
         struct { struct datachannel_t *dc; } dc;
         struct { connection_t *meta; node_t *next_hop; } meta;
     } target;
 } reverse_path_t;
 
+typedef struct mp_path_entry_t {
+    uint8_t path_id;                    /* 本端出向 ID；与对端 PING 的 ID 空间分离 */
+    reverse_path_t adapter;
+    uint64_t last_used_mono_ms;
+    uint16_t outstanding_probes;
+    bool ephemeral;
+} mp_path_entry_t;
+
 /* 从经验证的 recv_ctx 构造本地反向发送目标；不存在可回发路径时返回 false。 */
 bool recv_ctx_reverse_path(const recv_ctx_t *rx, node_t *authenticated_peer,
                            reverse_path_t *out);
-/* reverse path 注册到本地 path table，返回本地 path_id；不引入平行发送入口。 */
+/* per-peer 固定 16 槽表；key=(peer identity, kind, envelope, transport endpoint,
+   transport_generation)。命中则刷新，不分配新 ID；断链/重连递增 generation 并失效旧句柄。
+   临时槽 11..15 创建时设 idle deadline=now+2s；PATH_PING 放入 outstanding map 时引用计数 +1，匹配 PONG/超时/取消时 -1。仅 deadline 已过且 outstanding_probes==0 的最久未用临时槽可淘汰；无槽时返回 false、记 pong_unreplyable，不分配新 ID。固定槽 0..10 不可淘汰。peer 删除、UDP endpoint 变化、DC/meta 关闭或 generation 变化时清除相关槽并取消 outstanding probes；发送前校验 generation/transport 状态，陈旧句柄拒绝发送。 */
 bool mp_register_reverse_path(node_t *to, const reverse_path_t *path,
                               uint8_t *local_path_id);
+void mp_path_invalidate_transport(node_t *peer, uint64_t old_generation);
 /* 所有 PIN_PATH 和普通调度均经同一 mp_path_send；adapter 负责封装与实际写出。 */
 bool mp_path_send(node_t *to, uint8_t path_id, uint8_t type,
                   const void *data, uint16_t len, bool is_ping);
+/* P1a/P1b/P3 的固定槽：0 UDP-direct, 1 UDP-relay, 2..9 DC, 10 meta；
+   临时反向 Adapter 仅用 11..15，和 MAX_REPORT_PATHS=16 对齐。 */
 
 /* P3 扩展的接收结果 API：保留现有 size_t sptps_receive_data() 流式消费语义，
    新增 ex 版本同时返回认证/重放状态与消费字节数。 */
@@ -444,7 +459,7 @@ while(off < inlen) {
 REQ_KEY <from_name> <to_name> 200 <base64(sptps_datagram_with_PKT_CTRL)>
 ```
 
-- **明文控制载荷**上限 `1200B`；加上 `SPTPS_DATAGRAM_OVERHEAD = 21B` 后密文最长 `1221B`，base64 编码最长 `1632B`（不含字符串终止符），小于 [`MAX_STRING_SIZE = 2049`](../src/protocol.h#L83-L84) 与 `%2048s` 扫描上限；
+- **明文控制载荷**上限 `1200B`；加上 `SPTPS_DATAGRAM_OVERHEAD = 21B` 后密文最长 `1221B`，base64 编码最长 `1632B`（不含字符串终止符），小于 [`MAX_STRING_SIZE = 2049`](../src/protocol.h#L83-L84) 与 `%2048s` 扫描上限；仍须校验整条 meta 请求行：`REQ_KEY`、空格、`from_name`、`to_name`、`SPTPS_CTRL`、base64、换行及 NUL 的完整长度必须 `< MAXBUFSIZE`（[`net.h`](../src/net.h#L44-L45)：`MAXBUFSIZE = max(MAXSIZE, 2048) + 128`）。发送端用 checked formatter 预计算整行长度，超限则 fail closed 并报告错误，不得截断后入队；接收端 `receive_meta()` 拼接/扫描前也须校验整行边界。
 - 新旧中间节点均原样经 meta TCP 逐跳转发，绝不进入 `send_sptps_data()` / UDP；
 - 误发给旧版终点时走 `req_key_ext_h()` `default:` 返回 `true`，不断线、不重启 SPTPS。
 
@@ -467,6 +482,7 @@ REQ_KEY <from_name> <to_name> 200 <base64(sptps_datagram_with_PKT_CTRL)>
 | `0x10` | `TLV_PATH_PING` | 否 | 12 | `path_id:u8 \| reserved:u8 \| seq:u16 \| tx_time_us:u64` |
 | `0x11` | `TLV_PATH_PONG` | 否 | 16 | `path_id:u8 \| reserved:u8 \| seq:u16 \| echo_time_us:u64 \| hold_time_us:u32` |
 | `0x12` | `TLV_PATH_REPORT` | 否 | `5 + 19*N` | `report_seq:u32 \| count:u8 (1..MAX_REPORT_PATHS=16) \| [path_id:u8 \| rx_epoch:u16 \| rx_probe:u32 \| rx_unique:u32 \| rx_bytes:u32 \| rx_dup:u32] * count`（最大 `309B`，远小于 `1200B` 上限；`count == 0` 或 `count > 16` 拒绝） |
+| `0x13` | `TLV_PATH_REORDER` | 否 | `5 + 15*N` | `report_seq:u32 \| count:u8 (1..16) \| [remote_tx_path_id:u8 \| rx_epoch:u16 \| sample_count:u32 \| max_seq_lag:u32 \| max_arrival_gap_us:u32] * count`；接收端观察到的序号重排反馈，不表示未来上界；`remote_tx_path_id` 是报告接收方原先发出的 path ID，仅允许按该节点的出向 path map 查找，禁止直接用作数组索引 |
 
 **Subtype → 必需 / 可选 TLV 与承载通道矩阵**：
 
@@ -478,7 +494,7 @@ REQ_KEY <from_name> <to_name> 200 <base64(sptps_datagram_with_PKT_CTRL)>
 | `4` | `PUNCH_CANCEL` | P1b | `SPTPS_CTRL(200)` | `SESSION_ID`, `STREAM_IDX` | — |
 | `10` | `PATH_PING` | P3 | `SEND_MODE_PIN_PATH` | `PATH_PING` | — |
 | `11` | `PATH_PONG` | P3 | `SEND_MODE_PIN_PATH` | `PATH_PONG` | — |
-| `12` | `PATH_REPORT` | P3 | `SPTPS_CTRL(200)` | `PATH_REPORT` | — |
+| `12` | `PATH_REPORT` | P3 | `SPTPS_CTRL(200)` | `PATH_REPORT` | `PATH_REORDER`（接收端向发送端反馈实测重排；收到后按 `remote_tx_path_id` 查本地出向 path map，不作数组索引） |
 
 #### 4.4.4 打洞状态机与全序冲突裁决
 
@@ -649,7 +665,7 @@ DNS 与 failover 规则：`endpoint_resolve()` 必须保留所有 A/AAAA 结果�
 | `SPTPS_RECV_DUP` | **MAC 认证已通过**，但序号在重放窗口内已收到 | 静默丢弃载荷，**不触发 `send_req_key()`**，仅计入到达通道 `rx_dup` |
 | `SPTPS_RECV_ERR` | MAC/解密失败、过旧超出窗口或状态异常 | 记录日志，沿用 10s 节流触发 `send_req_key()` |
 
-启用多路径测量时，未显式配置 `ReplayWindow` 可将本地默认值从 16 字节（128 包）提升至 **至少 128 字节（1024 包）**，但这不启用跨路径并发。正式 P3 在无双方窗口协商和无运行时 bitmap 扩容机制前保持单路径；仅实验原型可在接收端以 §6.4 的 `R_local >= ceil(Pmax * Δarrival_max) + Bburst + M` 检查通过后启用并发。
+启用多路径测量时，未显式配置 `ReplayWindow` 可将本地默认值从 16 字节（128 包）提升至 **至少 128 字节（1024 包）**，但这不启用跨路径并发。正式 P3 在无双方窗口协商和无运行时 bitmap 扩容机制前保持单路径；实验原型只可依据 §6.4 的接收端重排观测反馈启用 best-effort 并发，不宣称可证明未来乱序边界。
 
 ### 6.2 `path_id` 方向映射、`rx_epoch` 与单向滑窗无偏丢包统计
 
@@ -760,7 +776,7 @@ $$
 - TCP 数据通道：有足够 PATH_PING 样本时使用对应方向的实测 loss；样本不足时按 `loss_unknown` 处理，不伪造 0% 丢包。若所有候选路径均 unknown，仅用 RTT/队列可用性作临时选择并限制为 `TCPProbeFloor`，取得有效样本后再纳入权重；
 - $C_i = \text{rate\_limit}_i$（UDP）或 $C_i = \max(\text{delivered\_rate}_i,\ \text{TCPProbeFloor})$（TCP，`TCPProbeFloor` 默认 `128 KB/s`）。
 
-**跨路径重排安全边界（P3 放行门槛）**：SPTPS replay window 是接收端本地策略，发送端不能假设知道对端的 `ReplayWindow`。当前无能力协商/动态更新窗口机制，因此正式 P3 默认禁用跨路径并发，仅允许单路径调度。实验性本地多路径原型可在接收端配置窗口，并以同一发送端序号对应的数据包实际到达时刻直接测量最大到达时间差 `Δarrival_max`；PATH_PING/PONG 的 RTT 不能推出单向时延差，不能作为其替代。令 `R_local` 为本地 replay window 实际容纳的序号跨度，`Pmax` 为接收端观测到的序号速率上界，`Bburst` 为接收端观测到的最大突发包数，`M` 为裕量，实验原型仅在 `R_local >= ceil(Pmax * Δarrival_max) + Bburst + M` 且窗口内持续观测新鲜时允许并发；接收端通过认证 SPTPS 序号及本地单调到达时间直接统计序号跨度/乱序深度，不以探测 RTT 推导。必须先以单路径运行完成 warm-up 并获得足够样本；样本不足、任一量未知、测量过期、预算超过本地窗口，或实际乱序深度逼近窗口保护阈值时，立即退化单路径。此观测不是对未来网络时延的数学上界，实验原型不得声称任意网络条件下无损。`ReplayWindow` 只在 `sptps_start()` 时确定；运行中不得假设可无损扩容。未来若实现动态扩容，须定义并验证 bitmap 状态迁移（序号基准、旧窗口保留/清理、并发接收同步）以及双方能力协商/重协商后再启用。
+**跨路径重排安全边界（P3 放行门槛）**：SPTPS replay window 是接收端本地策略，发送端不能假设知道对端的 `ReplayWindow`。正式 P3 在双方窗口协商与动态扩容前默认禁用跨路径并发。接收端以认证 SPTPS 序号和本地单调到达时钟维护每个 `remote_tx_path_id` 的重排观测：`max_seq_lag` 是该路径包到达时，已观察到的最大后续序号与当前序号的正向差；`max_arrival_gap_us` 是较小序号包晚于已到达较大序号包时，两者本地接收时间戳之差的最大值（只统计乱序到达样本；不是单向时延差估计）。接收端按 `TLV_PATH_REORDER` 经 `SPTPS_CTRL(200)` 反馈给发送端，发送端以 `remote_tx_path_id` 映射自己的出向 path 并将它作为风险信号；这不是未来上界保证，PATH_PING/PONG RTT 不能替代单向/到达时差。正式自适应加权并发在反馈与双方 ReplayWindow 能力协商、动态 bitmap 安全迁移机制完成前保持关闭。实验性 best-effort 并发须先单路径 warm-up，确认反馈新鲜且样本充足，并满足本地接收端 `R_local > max_seq_lag + Bburst + M`；反馈缺失/过期、epoch 改变、样本不足、实测 lag 接近保护阈值、或发生 replay-window 拒绝时立即退回单路径。该观测不能证明未来延迟边界，实验模式不得承诺无损。`ReplayWindow` 只在 `sptps_start()` 时确定；不得假设运行中可扩容。未来若要扩容，须实现 bitmap 序号基准迁移、旧窗口保留/清理、并发接收同步，并完成双方能力协商/重协商后再启用。
 
 逐包分配（使用 `send_ctx_t` 中的 `{flow_hash, is_critical}`）：
 1. **关键小包**（TCP 纯 ACK、SYN/FIN/RST、DNS(53)、ICMP、明文长度 ≤ 128B）→ 优先走「RTT 最低且 loss 有效并低于 `UDPLossHigh`」的路径；有效 loss 超阈值的路径不作为单发首选。若无路径 loss 有效，按已知 RTT/队列选择并受 `UDPMinRate`/`TCPProbeFloor` 探测限速，不假定 loss 为零。若 `MultipathRedundant = small` 且最佳已测路径 loss 超阈值，在第二条可用路径再发一份（由 §6.1 `SPTPS_RECV_DUP` 去重；单向 `PATH_PING` 统计不受重复业务包偏置）。
@@ -770,7 +786,7 @@ $$
    - `p` 满 → 溢出到下一条有余量路径 `p'`，遵守两条护栏：禁止从 TCP 溢出到 `degraded` 的 UDP；刚从 UDP 切到 TCP 的 `SwitchCooldown = 500ms` 内不溢回 UDP（短暂尾丢弃），避免单大流逐包乒乓乱序；
    - 所有路径均满 → 尾丢弃。
 
-策略模式 `MultipathMode`：`adaptive`（默认）| `udp` | `tcp`（兼容 P1 `PreferTCP = yes`）| `redundant`。
+策略模式 `MultipathMode`：`single`（正式默认）| `adaptive`（仅实验原型显式启用）| `udp` | `tcp`（兼容 P1 `PreferTCP = yes`）| `redundant`（实验原型）。
 
 ---
 
@@ -780,7 +796,7 @@ $$
 |--------|----|------|------|
 | `OPTION_DATACHANNEL` | `0x00200000` | **P1a** | 支持 `TDC1` 数据通道（直连与中心 Trunk） |
 | `OPTION_TCPPUNCH` | `0x00400000` | **P1b** | 支持 `TCP_ADDR_INFO` 与 `SPTPS_CTRL(200)` 打洞信令 |
-| `OPTION_MULTIPATH` | `0x00800000` | **P3** | 支持 `PATH_PING`/`PONG`/`REPORT` 与多路径调度 |
+| `OPTION_MULTIPATH` | `0x00800000` | **P3** | 支持 `PATH_PING`/`PONG`/`REPORT`/`REORDER`；正式 P3 先单路径测量，跨路径并发另需窗口协商/迁移 |
 
 防污染与容错规则：
 1. **只在 `send_ack()` 报文中临时携带**：效仿 [`protocol_auth.c:867`](../src/protocol_auth.c#L867) 的 `PROT_MINOR << 24`，**绝不在 `send_ack()` 前将这三个位写入 `c->options`**，避免 [`ack_h()` L1001](../src/protocol_auth.c#L1001) 的 `c->options |= options` 污染指向旧节点的边。
@@ -788,7 +804,7 @@ $$
    - 收到直连邻居 `ACK` 时，将对方实际携带的 `(options & CAP_ALL_MASK)` 并入 `n->cap_confirmed_mask`；
    - 收到对端合法 `TDC1` → 置 `OPTION_DATACHANNEL`；收到合法 `PUNCH_*` → 置 `OPTION_TCPPUNCH`；收到合法 `PATH_PONG`/`PATH_REPORT` → 置 `OPTION_MULTIPATH`；
    - 任一能力的判断使用 `(n->options | n->cap_confirmed_mask) & OPTION_XXX`，不会因 `graph.c` 图重算抖动或某项能力确认误推导出另一项能力。
-3. **跨中继控制安全**：`PUNCH_*` 与 `PATH_REPORT` 走 `REQ_KEY ... SPTPS_CTRL(200)`，原版中继原样转发，原版终点静默忽略并返回 `true`；仅 `PATH_PING/PONG` 走数据报 `PKT_CTRL = 8`，且只发给具备 `OPTION_MULTIPATH` 的节点，若发送后 2 秒内触发异常 `REQ_KEY` 则自动抑制该节点的 `OPTION_MULTIPATH` 5 分钟。
+3. **跨中继控制安全**：`PUNCH_*`、`PATH_REPORT` 与 `PATH_REORDER` 走 `REQ_KEY ... SPTPS_CTRL(200)`，原版中继原样转发，原版终点静默忽略并返回 `true`；仅 `PATH_PING/PONG` 走数据报 `PKT_CTRL = 8`，且只发给具备 `OPTION_MULTIPATH` 的节点，若发送后 2 秒内触发异常 `REQ_KEY` 则自动抑制该节点的 `OPTION_MULTIPATH` 5 分钟。
 4. 新增 meta 请求仅 `TCP_ADDR_INFO` 一条，追加在 `MTU_INFO` 之后，仅在直接邻居且双方支持 `OPTION_TCPPUNCH` 时按需单跳收发。不修改 `PROT_MAJOR` / `PROT_MINOR`。
 
 ---
@@ -826,7 +842,7 @@ $$
 | `WebSocketInsecure` | `no` | P2 | 仅调试：关闭 `wss://` 证书链与主机名验证并输出显著警告 |
 | `WebSocketPort` / `WebSocketPath` / `WebSocketTrustProxy` / `WebSocketPingInterval` | — / `/` / — / `25` | P2 | |
 | `TLSCertFile` / `TLSKeyFile` | — | P2 | tinc 直接提供 wss 时使用 |
-| `Multipath` / `MultipathMode` / `MultipathRedundant` | `yes` / `adaptive` / `small` | P3 | |
+| `Multipath` / `MultipathMode` / `MultipathRedundant` | `yes` / `single` / `small` | P3 测量原型 | `adaptive` 并发须显式实验开关；正式 P3 默认 `single`，未满足 §6.4 放行门槛时强制 single-path |
 | `UDPLossHigh` / `UDPLossLow` / `UDPMinRate` | `5` / `1` / `16K` | P3 | |
 | `TargetQueueDelay` / `TCPProbeFloor` / `SwitchCooldown` | `50` / `128K` / `500` | P3 | ms / B/s / ms |
 | `DataChannelStreams` | `1` | P4 | 1~8（NAT3↔NAT3 默认 1） |
@@ -924,7 +940,9 @@ PreferTCP = yes
 - `PATH_PONG` 逐字节回显 `tx_time_us`、扣除 `hold_time_us`、`u16 seq` 环绕精确匹配及迟到/重复 PONG 忽略测试；验证 UDP direct relay-capable peer 的线上封装 `nullid|from_id|datagram`（接收端剥离 nullid 后仍识别 direct）、UDP relay 的 `final_to_id|from_id|datagram`（`final_to_id` 为认证的端到端 peer 且不等于 `relay_peer->id`）、TDC1 `kind=0` 封装均由统一 path Adapter 生成；验证不可回发的已认证 PING 计入 `rx_probe`/`pong_unreplyable` 而不计 `tx_probe`，且不把远端 `path_id` 当成本地路径 ID。
 - `send_ctx`/`recv_ctx` 重入测试：作用域已占用时入口返回错误、不覆盖外层上下文，退出路径恢复槽位；覆盖正常返回及 SPTPS 回调失败。
 - 首行/请求解析长度测试：每次追加前验证 `inbuf.len + incoming_len <= sizeof(inbuf)`；达到 `MAXBUFSIZE` 仍无完整行时立即拒绝/关闭，不截断后继续解析；恰好边界、超界与分片超界均覆盖，并把终止符/NUL 预留计入预算。
-- P3 重排保护测试：正式 P3 在无窗口协商/动态扩容时确认强制单路径；实验原型使用接收端实际序号到达时差验证 `R_local >= ceil(Pmax * Δarrival_max) + Bburst + M`；测量缺失/过期或超预算时退化单路径；禁止以 RTT 代替单向到达差或假设运行时可扩容 bitmap。
+- `SPTPS_CTRL(200)` 完整 meta 行测试：以最大允许节点名及 1200B 控制载荷计算 `REQ_KEY`、分隔符、from/to、子类型、base64、换行/NUL 的整行长度；长度超 `MAXBUFSIZE` 前发送端拒绝，接收端不截断处理。
+- P3 重排保护测试：正式 P3 在无窗口协商/动态扩容时确认强制单路径；验证接收端按 `remote_tx_path_id` 生成 `TLV_PATH_REORDER` 并经 meta SPTPS_CTRL 反馈，发送端正确关联本地出向 path；反馈缺失/过期、epoch 改变、样本不足、`max_seq_lag` 接近保护阈值或 replay-window 拒绝时退回单路径；禁止以 RTT 推导到达时差或假设运行时可扩容 bitmap；实验并发标记 best-effort，不宣称未来上界保证。
+- 反向路径生命周期测试：验证同键复用不泄漏槽位、peer/DC/meta 重连 generation 使旧句柄失效、探测未完成槽不可淘汰、idle ephemeral LRU 淘汰及 5 个临时槽耗尽时 fail closed/计数可观测。
 - 滑窗冷启动与样本不足测试：`win_tx_1s < 10` 且 `win_tx_4s < 20` 时丢包率无效、不触发 AIMD 或 `degraded` 计数；仅快窗口有效时可触发突发降速但不得读取无效 `loss_4s`；窗口重置/epoch 变更后旧丢包率不得沿用；无效 loss 路径不得以零丢包参与权重或关键包首选。
 
 ### 12.2 netns 集成测试
@@ -974,11 +992,11 @@ flowchart LR
 
 | 阶段 | 内容 | 验收标准 |
 |------|------|----------|
-| **P1a** | `OPTION_DATACHANNEL`、`send_ctx_t`/`recv_ctx_t` 框架、`TDC1` 前导行/半包嗅探、SPTPS 认证与 tail-byte 移交、三角色方向感知帧绑定、双 `ACTIVE` 裁决、`DataChannelQueueLimit` 尾丢弃、叶子主动维护 Trunk、公网直连与中心 Trunk、临时端口防冲突、保活与调优 | `test_tdc1_parser` + `datachannel.py` 全通过 |
-| **P1b** | `OPTION_TCPPUNCH`、端口复用与源 IP 绑定、`TIME_WAIT` 处理、`TCP_ADDR_INFO REQ/ANS/NONE`、`REQ_KEY SPTPS_CTRL(200)`、`PKT_CTRL` TLV 与全序冲突状态机、同时连接（`EADDRNOTAVAIL` + tarpit 有界配额） | `test_pathctl_tlv` + `tcp_punch.py` 全通过（20 次至少 19 次 ≤ 10s 打通） |
+| **P1a** | `OPTION_DATACHANNEL`、`send_ctx_t`/`recv_ctx_t` 框架、`TDC1` 前导行/半包嗅探、SPTPS 认证与 tail-byte 移交、三角色方向感知帧绑定、双 `ACTIVE` 裁决、`DataChannelQueueLimit` 尾丢弃、叶子主动维护 Trunk、公网直连与中心 Trunk、临时端口防冲突、保活与调优（受控原型范围） | `test_tdc1_parser` + `datachannel.py` 全通过 |
+| **P1b** | `OPTION_TCPPUNCH`、端口复用与源 IP 绑定、`TIME_WAIT` 处理、`TCP_ADDR_INFO REQ/ANS/NONE`、`REQ_KEY SPTPS_CTRL(200)`、`PKT_CTRL` TLV 与全序冲突状态机、同时连接（`EADDRNOTAVAIL` + tarpit 有界配额；谨慎推进设计） | `test_pathctl_tlv` + `tcp_punch.py` 全通过（20 次至少 19 次 ≤ 10s 打通） |
 | **P1c** | `PreferTCP = yes/no`、指数退避与映射变更重建、`tinc info`、Windows/macOS/Android 适配与文档 | UDP 限速 100 KB/s 场景吞吐达标 |
 | **P2** | 事件驱动 `transport_t`、`endpoint_t` 模型、RFC 6455、同端口递归嗅探、nginx 反代、TLS | `websocket.py` 通过 |
-| **P3** | 先做测量原型（`path_id` + `rx_epoch` + 单向 `PATH_PING` 双尺度滑窗 + `sptps` 重复包区分 + UDP AIMD）；在双方窗口协商与运行时安全扩容机制实现前正式保持单路径，实验并发须满足接收端实测重排不变量 | `multipath.py` 通过，含 §6.4 重排保护验收 |
+| **P3** | 仅做测量/单路径原型（`path_id` + `rx_epoch` + 单向 `PATH_PING` 双尺度滑窗 + `sptps` 重复包区分 + UDP AIMD）；正式自适应加权跨路径并发阻断，直到双方 ReplayWindow 协商、反馈关联与 bitmap 安全迁移完成并验证 | `multipath.py` 测量/单路径测试通过；并发不得作为本阶段验收项 |
 | **P4** | `DataChannelStreams`（按 NAT 区分）、CDN 适配、可选重排与 FEC | 按需交付 |
 
 ---
