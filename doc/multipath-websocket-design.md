@@ -116,8 +116,8 @@ bool send_sptps_record_ctx(node_t *to, uint8_t type, const void *data, uint16_t 
 
 执行流程：
 1. `send_sptps_packet()` 在压缩与加密**之前**解析明文 IP/TCP/UDP 头填充 `send_ctx_t`，调用 `send_sptps_record_ctx(n, type, payload, plen, &ctx)`；
-2. `pathctl_send()` 发送 `PUNCH_*` / `PATH_REPORT` 时传 `mode = SEND_MODE_FORCE_META_TCP`；发送 `PATH_PING` 时传 `mode = SEND_MODE_PIN_PATH, is_ping = true, pinned_path_id = p->id`；发送 `PATH_PONG` 时传 `mode = SEND_MODE_PIN_PATH, is_ping = false, pinned_path_id = reply_pid`；
-3. `send_sptps_record_ctx()` 断言 `!has_send_ctx`，写入静态 `current_send_ctx = *ctx; has_send_ctx = true;`，同步调用 `sptps_send_record()`，返回前立即清零 `has_send_ctx = false`；
+2. `pathctl_send()` 发送 `PUNCH_*` / `PATH_REPORT` 时传 `mode = SEND_MODE_FORCE_META_TCP`；发送 `PATH_PING` 时传 `mode = SEND_MODE_PIN_PATH, is_ping = true, pinned_path_id = p->id`；发送 `PATH_PONG` 时传 `mode = SEND_MODE_PIN_PATH, is_ping = false`，`pinned_path_id` 使用从对应 `recv_ctx` 得到的本地反向路径句柄（不得使用 PING 载荷中的远端 `path_id`，见 §6.2）；
+3. `send_sptps_record_ctx()` 检查静态作用域上下文是否已占用；若已占用，记录内部编程错误并返回 `false`（不得覆盖外层上下文，也不得在发布构建中仅依赖 `assert`）。否则写入 `current_send_ctx = *ctx; has_send_ctx = true;`，同步调用 `sptps_send_record()`，并在统一清理路径恢复 `has_send_ctx = false`。该作用域只允许同步、不可重入地调用；当前事件循环及 SPTPS 回调不得在该调用栈内再次调用 `send_sptps_record_ctx()`。未通过此入口的既有调用保持 `ctx == NULL`；未来若引入可重入回调或异步发送，必须改为显式上下文传递/栈，而不能继续使用单一静态槽；
 4. `send_sptps_data()` 读取 `ctx = has_send_ctx ? &current_send_ctx : NULL`：
    - `type == SPTPS_HANDSHAKE`：始终走现有握手路径（不受 `ctx` 影响）；
    - `ctx && ctx->mode == SEND_MODE_FORCE_META_TCP`：此处 `len` 是 **SPTPS 加密后**的数据报长度；断言 `len - SPTPS_DATAGRAM_OVERHEAD <= 1200`（即明文控制载荷 ≤1200B，线上密文 ≤1221B），base64 编码后走 `send_request(to->nexthop->connection, "%d %s %s %d %s", REQ_KEY, from->name, to->name, SPTPS_CTRL, b64)`；
@@ -353,7 +353,7 @@ while(off < inlen) {
 
 **应用层发送队列上限与尾丢弃（从 P1a 起强制生效，防止 P1c `PreferTCP` 出现无界排队与 bufferbloat）**：
 - **所有**数据通道（`DC_ROLE_DIRECT`、`DC_ROLE_TRUNK_CLIENT`、`DC_ROLE_TRUNK_SERVER`）在将 `kind = 0` 帧写入 `dc->outbuf` 前，均强制按**完整帧**检查：
-  - `queued = dc->outbuf.len + kernel_notsent_bytes`；`kernel_notsent_bytes` 在 Linux 由 `SIOCOUTQ` / `TCP_INFO` 获得，其他平台不可用时按 `0` 处理（此时依赖 `SO_SNDBUF` 上限）；
+  - `queued = dc->outbuf.len + kernel_unsent_bytes`。Linux 优先使用 `TCP_INFO.tcpi_notsent_bytes`（内核支持时）衡量尚未发送字节；`SIOCOUTQ`/`TIOCOUTQ` 通常包含尚未确认数据，**不得声称其等于未发送字节**。没有精确未发送指标的平台，可用 `min(SIOCOUTQ/TIOCOUTQ, SO_SNDBUF)` 作为保守积压估算并记录口径（可能把已发送未确认数据计入而过度丢弃）；若两者均不可用，则以内核 `SO_SNDBUF` 配置上限约束内核队列，并明确只能用 `outbuf.len` 作应用层精确计量，不能把整个 `SO_SNDBUF` 容量误当作当前队列占用；
   - P1a / P1c：`queued + 3 + len > DataChannelQueueLimit` 时达到上限（默认 `256K`，中心中继 `DC_ROLE_TRUNK_SERVER` 可单独由 `RelayQueueLimit` 覆盖，默认同样 `256K`）；
   - P3：上限收紧为 `min(DataChannelQueueLimit, queue_limit_from_target_delay)`；
   - 达到上限时**直接尾丢弃整个新帧**（返回 `true` 不关闭通道，累计 `dc->tx_drops` 供 `tinc info` 观测），让隧道内 TCP 自行退避；绝不能只入队半个 `kind = 0` 帧。若内核 `send()` 部分写入，已接受帧的剩余字节必须完整保留在 `dc->outbuf` 队首，后续新帧只能追加在其后；
@@ -624,6 +624,7 @@ DNS 与 failover 规则：`endpoint_resolve()` 必须保留所有 A/AAAA 结果�
 2. **严格单向 Probe 口径（不混入 `PATH_PONG`）**：
    - A **仅在发送 `PATH_PING` 时**（通过 `send_ctx_t.mode = SEND_MODE_PIN_PATH, is_ping = true`）递增该路径的 `tx_probe`；发送 `PATH_PONG` 时 `is_ping = false`，**绝不递增 `tx_probe`**；
    - B **仅在收到 `PATH_PING` 时**（通过 `current_recv_ctx` 定位到达通道 `ch`）递增 `ch->rx_probe` 并绑定 `ch->remote_tx_path_id = ping.path_id`；收到 `PATH_PONG` **绝不递增 `rx_probe`**；
+   - PING 载荷中的 `path_id` 属于发起方的出向路径命名空间，不能作为接收方本地 `pinned_path_id` 使用。接收方必须从 `recv_ctx` 将实际到达接口映射为本地可写的反向路径句柄：UDP 按真实源地址/本地 socket 选择可回发的 UDP 路径，DC 按同一 `datachannel_t` 的反向发送路径选择；若该通道不可回发则丢弃 PING，不得猜测或改用另一条路径。PONG 的载荷 `path_id` 回显 PING 的远端路径 ID；其本地 `pinned_path_id` 则使用上述反向路径句柄。两者是不同字段/命名空间。
    - 探测频率：活跃 UDP 路径（近 2s 有数据发送）为 **`20 次/秒`（每 50ms，约 0.8 KB/s 开销）**；空闲 UDP 与 TCP 路径为 `2 次/秒`。`PATH_PING` 永不双发。
    - **`PATH_PING/PONG` 时间与序号语义**：`tx_time_us` 使用发送方 `CLOCK_MONOTONIC` 微秒时间；`PATH_PONG.echo_time_us` 必须**逐字节复制**对应 PING 的 `tx_time_us`，不得转换为接收方时钟；`hold_time_us` 是接收方从认证通过该 PING 到实际发出 PONG 的单调时钟差值（`u32` 微秒，溢出饱和）。发送方计算 `rtt_us = max(0, now_mono_us - echo_time_us - hold_time_us)`。`seq` 为发送方每路径独立递增的 `u16`，按模 `2^16` 环绕；仅当 `(path_id, seq)` 精确匹配一个未完成 PING 且 `echo_time_us` 一致时才接受 PONG，重复/迟到/未知 PONG 静默忽略。
 3. **`rx_epoch` 防止重连计数归零后永久忽略**：
@@ -642,9 +643,9 @@ if(d_rx_probe > 0x7fffffffU || d_tx_probe > 0x7fffffffU || d_rx_bytes > 0x7fffff
     return; /* 仅当同 epoch 内出现非法跳变时忽略本周期 */
 ```
 
-- **双尺度评估**：
-  - **快响应窗口**（近 `1s` = 2 槽，活跃 UDP 约 20 样本）：若 `win_tx_1s >= 10` 且 `loss_1s >= 0.20`，立即触发降速（1 秒内响应突发限速）；
-  - **稳态窗口**（近 `4s` = 8 槽，活跃 UDP 约 80 样本，分辨率 ~1.25%）：当 `win_tx_4s >= 20` 时计算稳态丢包率 `loss_4s = clamp(1 - win_rx_4s / win_tx_4s, 0, 1)`，驱动 `5%` / `1%` AIMD 阈值，统计稳定无抖动；
+- **双尺度评估与冷启动有效性**：
+  - **快响应窗口**（近 `1s` = 2 槽，活跃 UDP 约 20 样本）：仅当 `win_tx_1s >= 10` 时，`loss_1s = clamp(1 - win_rx_1s / win_tx_1s, 0, 1)` 才有效；若 `loss_1s >= 0.20` 立即触发降速（1 秒内响应突发限速）；
+  - **稳态窗口**（近 `4s` = 8 槽，活跃 UDP 约 80 样本，分辨率 ~1.25%）：仅当 `win_tx_4s >= 20` 时，`loss_4s = clamp(1 - win_rx_4s / win_tx_4s, 0, 1)` 才有效，驱动 `5%` / `1%` AIMD 阈值；未达门槛时 `loss_4s` 标记为无效，不得读取未初始化值或沿用已过期窗口值；
 - 吞吐率 `delivered_rate_i = d_rx_bytes / dt_s`（EWMA $\alpha = 0.25$）；RTT 用 RFC 6298 `srtt/rttvar`，冷启动默认 `100ms`（UDP 若已有 `udp_ping_rtt` 则继承）。
 
 ### 6.3 UDP 速率控制与 TCP 队列控制
@@ -654,9 +655,15 @@ if(d_rx_probe > 0x7fffffffU || d_tx_probe > 0x7fffffffU || d_rx_bytes > 0x7fffff
 ```c
 double srtt_s = fmax(p->srtt_us / 1e6, 0.005);
 double dt_s   = fmax(dt_us / 1e6, 0.1);
-double eff_loss = (win_tx_1s >= 10 && loss_1s >= 0.20) ? loss_1s : loss_4s;
+bool fast_valid = win_tx_1s >= 10;
+bool steady_valid = win_tx_4s >= 20;
+bool fast_bad = fast_valid && loss_1s >= 0.20;
+bool loss_valid = fast_bad || steady_valid;
+double eff_loss = fast_bad ? loss_1s : (steady_valid ? loss_4s : 0.0);
 
-if(win_tx_4s >= 20 || (win_tx_1s >= 10 && loss_1s >= 0.20)) {
+/* 样本不足时不按丢包率降速/增速，也不改变 degraded 状态计数。 */
+if(loss_valid) {
+  if(fast_bad || steady_valid) {
     if(eff_loss > udp_loss_high) {               /* 默认 5% */
         p->rate_limit = fmax(udp_min_rate, p->delivered_rate * 0.85);
     } else if(win_tx_4s >= 40 && loss_4s < udp_loss_low && p->bucket_exhausted_in_period) {
@@ -664,12 +671,13 @@ if(win_tx_4s >= 20 || (win_tx_1s >= 10 && loss_1s >= 0.20)) {
         double step = fmin(fmax(p->rate_limit * 0.05, additive), p->rate_limit * 0.25);
         p->rate_limit += step;
     }
+  }
 }
 
-/* degraded 进入与退出：good_periods 每个报告周期最多递增一次 */
-if(eff_loss > 0.30) {
+/* degraded 进入与退出：仅 loss_valid 时更新；good_periods 每个报告周期最多递增一次 */
+if(loss_valid && eff_loss > 0.30) {
     if(++p->bad_periods >= 3) { p->degraded = true; p->good_periods = 0; }
-} else if(p->degraded && win_tx_4s >= 20) {
+} else if(loss_valid && p->degraded && steady_valid) {
     unsigned required = 0;
     if(loss_4s < udp_loss_low) {
         required = 3;                 /* 低丢包快速恢复 */
@@ -684,7 +692,7 @@ if(eff_loss > 0.30) {
     } else {
         p->good_periods = 0;
     }
-} else if(eff_loss <= 0.30) {
+} else if(loss_valid && eff_loss <= 0.30) {
     p->bad_periods = 0;
 }
 ```
@@ -866,7 +874,8 @@ PreferTCP = yes
 - `PKT_CTRL` 必选 TLV 缺失拒绝、单值 TLV 重复拒绝、未知 TLV 跳过、非零 `flags/reserved` 拒绝、>8 候选地址拒绝、IPv6 `fe80::/10` 过滤、`PATH_REPORT count == 0 || count > 16` 拒绝；
 - 打洞全序冲突状态机（含 `cur_init == peer`、双 `ACTIVE` 收敛、未知 `ACK` 静默忽略 vs `recent_local_sids` 发 `CANCEL`）；
 - `uint32_t` 计数器环绕与 `rx_epoch` 变更重对齐测试；
-- `PATH_PONG` 逐字节回显 `tx_time_us`、扣除 `hold_time_us`、`u16 seq` 环绕精确匹配及迟到/重复 PONG 忽略测试。
+- `PATH_PONG` 逐字节回显 `tx_time_us`、扣除 `hold_time_us`、`u16 seq` 环绕精确匹配及迟到/重复 PONG 忽略测试；验证 UDP/DC 的 PONG 均沿 `recv_ctx` 指定的本地反向路径发送，且不把远端 `path_id` 当成本地 `pinned_path_id`。
+- 滑窗冷启动与样本不足测试：`win_tx_1s < 10` 且 `win_tx_4s < 20` 时丢包率无效、不触发 AIMD 或 `degraded` 计数；仅快窗口有效时可触发突发降速但不得读取无效 `loss_4s`；窗口重置/epoch 变更后旧丢包率不得沿用。
 
 ### 12.2 netns 集成测试
 
