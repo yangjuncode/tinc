@@ -1,6 +1,6 @@
 # tinc 多路径传输方案：TCP 打洞 + 数据通道 + WebSocket + UDP/TCP 自适应并发
 
-> 状态：设计稿 v4.2（按 v4.1 复审意见修订，待复审；通过后建议先实施受控 P1a 原型）
+> 状态：设计稿 v4.5
 > 适用代码基线：tinc 1.1（`PROT_MAJOR 17` / `PROT_MINOR 7`），分支 `tcp`
 > 需求来源：多个站点 UDP 被 QoS 限速到约 100 KB/s 且丢包严重，现有 tinc 只要 UDP 通了就一直走 UDP，整体体验很差。
 
@@ -116,12 +116,12 @@ bool send_sptps_record_ctx(node_t *to, uint8_t type, const void *data, uint16_t 
 
 执行流程：
 1. `send_sptps_packet()` 在压缩与加密**之前**解析明文 IP/TCP/UDP 头填充 `send_ctx_t`，调用 `send_sptps_record_ctx(n, type, payload, plen, &ctx)`；
-2. `pathctl_send()` 发送 `PUNCH_*` / `PATH_REPORT` 时传 `mode = SEND_MODE_FORCE_META_TCP`；发送 `PATH_PING` 时传 `mode = SEND_MODE_PIN_PATH, is_ping = true, pinned_path_id = p->id`；发送 `PATH_PONG` 时传 `mode = SEND_MODE_PIN_PATH, is_ping = false`，`pinned_path_id` 使用从对应 `recv_ctx` 得到的本地反向路径句柄（不得使用 PING 载荷中的远端 `path_id`，见 §6.2）；
+2. `pathctl_send()` 发送 `PUNCH_*` / `PATH_REPORT` 时传 `mode = SEND_MODE_FORCE_META_TCP`；发送 `PATH_PING` 时传 `mode = SEND_MODE_PIN_PATH, is_ping = true, pinned_path_id = p->id`；处理 PING 时先由 `recv_ctx_reverse_path()` 得到 Adapter，再经 `mp_register_reverse_path()` 注册/查找为本地 path table 的 ID，发送 PONG 时传 `mode = SEND_MODE_PIN_PATH, is_ping = false, pinned_path_id = local_reply_path_id`。因此 PING 载荷远端 `path_id` 仅写入 PONG 载荷，不参与本地 path 查找；不存在可回发 Adapter 时不发送 PONG（见 §6.2）；
 3. `send_sptps_record_ctx()` 检查静态作用域上下文是否已占用；若已占用，记录内部编程错误并返回 `false`（不得覆盖外层上下文，也不得在发布构建中仅依赖 `assert`）。否则写入 `current_send_ctx = *ctx; has_send_ctx = true;`，同步调用 `sptps_send_record()`，并在统一清理路径恢复 `has_send_ctx = false`。该作用域只允许同步、不可重入地调用；当前事件循环及 SPTPS 回调不得在该调用栈内再次调用 `send_sptps_record_ctx()`。未通过此入口的既有调用保持 `ctx == NULL`；未来若引入可重入回调或异步发送，必须改为显式上下文传递/栈，而不能继续使用单一静态槽；
 4. `send_sptps_data()` 读取 `ctx = has_send_ctx ? &current_send_ctx : NULL`：
    - `type == SPTPS_HANDSHAKE`：始终走现有握手路径（不受 `ctx` 影响）；
    - `ctx && ctx->mode == SEND_MODE_FORCE_META_TCP`：此处 `len` 是 **SPTPS 加密后**的数据报长度；断言 `len - SPTPS_DATAGRAM_OVERHEAD <= 1200`（即明文控制载荷 ≤1200B，线上密文 ≤1221B），base64 编码后走 `send_request(to->nexthop->connection, "%d %s %s %d %s", REQ_KEY, from->name, to->name, SPTPS_CTRL, b64)`；
-   - `ctx && ctx->mode == SEND_MODE_PIN_PATH`：直接写入 `to->mp->paths[ctx->pinned_path_id]`（对应 UDP 套接字或 `datachannel_t`），绝不进入权重调度；若 `ctx->is_ping` 则该路径 `tx_probe++`；
+   - `ctx && ctx->mode == SEND_MODE_PIN_PATH`：调用统一 `mp_path_send(to, ctx->pinned_path_id, type, data, len, ctx->is_ping)`，经本地 path table 对应 Adapter 发送，绝不进入权重调度；Adapter 负责 UDP direct/relay、TDC1 等封装；仅在底层成功接受发送时若 `ctx->is_ping` 才递增该本地路径 `tx_probe`；
    - 其他（`SEND_MODE_NORMAL` 或中继帧 `ctx == NULL`）：进入 P1 `PreferTCP`/DC 分发或 P3 `mp_send()`。
 
 ```c
@@ -133,7 +133,7 @@ typedef enum {
 } arrival_kind_t;
 
 typedef enum {
-    RX_ENVELOPE_DATAGRAM = 0, /* UDP direct：原始 SPTPS datagram */
+    RX_ENVELOPE_DATAGRAM = 0, /* UDP direct：SPTPS datagram；relay-capable peer 线上仍带 nullid|from_id */
     RX_ENVELOPE_UDP_RELAY,    /* UDP relay：to_id | from_id | SPTPS datagram */
     RX_ENVELOPE_DC_FRAME,     /* TDC1 kind=0：to_id | from_id | SPTPS datagram */
     RX_ENVELOPE_META_RECORD,  /* meta SPTPS_PACKET / REQ_KEY(200) */
@@ -163,11 +163,14 @@ typedef struct reverse_path_t {
 } reverse_path_t;
 
 /* 从经验证的 recv_ctx 构造本地反向发送目标；不存在可回发路径时返回 false。 */
-bool recv_ctx_reverse_path(const recv_ctx_t *rx, reverse_path_t *out);
-/* adapter 按 envelope 封装：UDP relay / DC frame 均重建 to_id|from_id|datagram。 */
-bool send_sptps_datagram_on_path(node_t *to, uint8_t type, const void *data,
-                                 uint16_t len, const reverse_path_t *path,
-                                 bool is_ping);
+bool recv_ctx_reverse_path(const recv_ctx_t *rx, node_t *authenticated_peer,
+                           reverse_path_t *out);
+/* reverse path 注册到本地 path table，返回本地 path_id；不引入平行发送入口。 */
+bool mp_register_reverse_path(node_t *to, const reverse_path_t *path,
+                              uint8_t *local_path_id);
+/* 所有 PIN_PATH 和普通调度均经同一 mp_path_send；adapter 负责封装与实际写出。 */
+bool mp_path_send(node_t *to, uint8_t path_id, uint8_t type,
+                  const void *data, uint16_t len, bool is_ping);
 
 /* P3 扩展的接收结果 API：保留现有 size_t sptps_receive_data() 流式消费语义，
    新增 ex 版本同时返回认证/重放状态与消费字节数。 */
@@ -264,6 +267,7 @@ TDC1 <mode> <session_id_hex> <from_name> <to_name> <stream_idx>\n
 | `<stream_idx>` | 十进制无符号整数 `0..7`（P1a/P1b 仅接受 `0`；P4 放开至配置上限） |
 
 安全与解析约束：
+- **所有基于 `MAXBUFSIZE` 的请求/首行缓冲均按完整数组长度校验**：追加 `incoming_len` 前检查 `inbuf.len <= sizeof(inbuf)` 且 `incoming_len <= sizeof(inbuf) - inbuf.len`；若协议还需 NUL 终止符，另预留 1 字节。收到未终止行使缓冲达到上限仍无换行时立即拒绝/关闭，不得截断后继续解析；此规则同时适用于 `receive_meta()` 类固定数组解析，禁止在 `buffer_compact()` 后无界追加。
 - 前导行最大长度 **`256` 字节**（含 `\n`）；超过 256 字节仍未见 `\n` 立即关闭；
 - 前导行超时 **`5s`**（`accept()` 或 `connect()` 后 5 秒内未完成前导行与角色确认则关闭）；
 - **半包缓冲嗅探**：`accept()` 后在初始状态先在 `inbuf` 累积字节，凑齐至少 6 字节或见到 `\n`（或 TLS 首两字节 `0x16 0x03`）再判定；首部为 `TDC1 ` 则立即移交 `datachannel_preamble_h()`，绝不进入 `receive_request()`（防止 `atoi("TDC1") == 0 == ID`）。
@@ -383,7 +387,7 @@ while(off < inlen) {
 
 **应用层发送队列上限与尾丢弃（从 P1a 起强制生效，防止 P1c `PreferTCP` 出现无界排队与 bufferbloat）**：
 - **所有**数据通道（`DC_ROLE_DIRECT`、`DC_ROLE_TRUNK_CLIENT`、`DC_ROLE_TRUNK_SERVER`）在将 `kind = 0` 帧写入 `dc->outbuf` 前，均强制按**完整帧**检查：
-  - 分开维护应用层待发队列与内核观测量，禁止混为单一 `queued`：`delay_queue_bytes = dc->outbuf.len + kernel_notsent_bytes` 用于目标排队时延；Linux 优先 `TCP_INFO.tcpi_notsent_bytes`，可用时也可用 `SIOCOUTQNSD`（仅表示未发送数据）。`socket_backlog_estimate = dc->outbuf.len + kernel_unacked_bytes` 只是保守积压估算，不等于内核内存占用；Linux `SIOCOUTQ`/`TIOCOUTQ` 表示尚未确认数据口径，不能称为未发送数据或真实内存占用。分别设 `TargetQueueDelay` 软阈值和应用层 `DataChannelQueueLimit` 硬预算；`SO_SNDBUF` 是内核队列配置上限，不是当前占用。无精确指标时按 `dc->outbuf.len` 控制可知队列，并将内核排队估算标为 unknown；不得虚构为零或把 socket buffer 全容量冒充当前积压。
+  - 分开维护应用层待发队列与内核观测量，禁止混为单一 `queued`：`delay_queue_bytes = dc->outbuf.len + kernel_notsent_bytes` 用于目标排队时延；Linux 优先 `TCP_INFO.tcpi_notsent_bytes`，可用时也可用 `SIOCOUTQNSD`（仅表示未发送数据）。`socket_backlog_estimate` 是 `dc->outbuf.len + kernel_send_queue_bytes` 的保守估算，不是内核内存占用；Linux `SIOCOUTQ`/`TIOCOUTQ` 是发送队列合并口径（notsent + 未确认），不能称为单独 unacked 或真实内存占用。分别设 `TargetQueueDelay` 软阈值和应用层 `DataChannelQueueLimit` 硬预算；`SO_SNDBUF` 是内核队列配置上限，不是当前占用。无精确指标时按 `dc->outbuf.len` 控制可知队列，并将内核排队估算标为 unknown；不得虚构为零或把 socket buffer 全容量冒充当前积压。
   - P1a / P1c：按 `dc->outbuf.len + 3 + len <= DataChannelQueueLimit` 检查应用层硬上限。`DataChannelQueueLimit` 默认 `256K`，中心中继 `DC_ROLE_TRUNK_SERVER` 可由 `RelayQueueLimit` 覆盖（默认同样 `256K`）；内核 `SO_SNDBUF` 单独配置/限制，不能与应用层字节数相加后声称得到真实内存占用。若可观测内核积压超过其单独配置的保护阈值，则同样尾丢弃；无指标时报告 unknown，不能伪装成零；
   - P3：仅在有可靠 notsent 指标时使用排队时延门槛 `delay_queue_limit = min(DataChannelQueueLimit, queue_limit_from_target_delay)`；无指标时以 `dc->outbuf.len` 作为可知部分、标记估算不完整，并由应用层硬上限及 socket buffer 限额兜底；
   - 达到上限时**直接尾丢弃整个新帧**（返回 `true` 不关闭通道，累计 `dc->tx_drops` 供 `tinc info` 观测），让隧道内 TCP 自行退避；绝不能只入队半个 `kind = 0` 帧。若内核 `send()` 部分写入，已接受帧的剩余字节必须完整保留在 `dc->outbuf` 队首，后续新帧只能追加在其后；
@@ -412,7 +416,7 @@ while(off < inlen) {
 | `TCP_NOTSENT_LOWAT`（16KB） | Linux / macOS | 保持内核未发队列很小，排队留在应用层可控 |
 | `SO_SNDBUF`（256KB） | Windows / BSD | 无 `NOTSENT_LOWAT` 时限制内核队列 |
 | `TCP_CONGESTION = bbr` | Linux（可配） | 高丢包链路下吞吐远好于 cubic |
-| `TCP_INFO` / `SIOCOUTQNSD` / `SIOCOUTQ` | Linux | `TCP_INFO.tcpi_notsent_bytes` 或 `SIOCOUTQNSD` 用于未发送队列估计；`SIOCOUTQ` 用于未确认积压估计；均不得混作真实内存占用 |
+| `TCP_INFO` / `SIOCOUTQNSD` / `SIOCOUTQ` | Linux | `TCP_INFO.tcpi_notsent_bytes` 或 `SIOCOUTQNSD` 用于未发送队列估计；`SIOCOUTQ` 是合并发送队列口径（notsent + 未确认），不可当作单独 unacked 或真实内存占用 |
 | `SIO_IDEAL_SEND_BACKLOG_QUERY` | Windows | 估算发送积压 |
 
 ---
@@ -645,7 +649,7 @@ DNS 与 failover 规则：`endpoint_resolve()` 必须保留所有 A/AAAA 结果�
 | `SPTPS_RECV_DUP` | **MAC 认证已通过**，但序号在重放窗口内已收到 | 静默丢弃载荷，**不触发 `send_req_key()`**，仅计入到达通道 `rx_dup` |
 | `SPTPS_RECV_ERR` | MAC/解密失败、过旧超出窗口或状态异常 | 记录日志，沿用 10s 节流触发 `send_req_key()` |
 
-启用多路径且未显式配置 `ReplayWindow` 时，自动将 `ReplayWindow` 从 16 字节（128 包）提升至 **至少 128 字节（1024 包）**；这只是兼容性默认下限，不代表对跨路径乱序安全的充分证明。P3 必须按 §6.4 的 `ceil(Pmax * ΔRTTmax) + Bburst + M` 不变量校验并提升窗口；无法满足或没有可信上界时禁用跨路径并发，退化为单路径/PreferTCP。
+启用多路径测量时，未显式配置 `ReplayWindow` 可将本地默认值从 16 字节（128 包）提升至 **至少 128 字节（1024 包）**，但这不启用跨路径并发。正式 P3 在无双方窗口协商和无运行时 bitmap 扩容机制前保持单路径；仅实验原型可在接收端以 §6.4 的 `R_local >= ceil(Pmax * Δarrival_max) + Bburst + M` 检查通过后启用并发。
 
 ### 6.2 `path_id` 方向映射、`rx_epoch` 与单向滑窗无偏丢包统计
 
@@ -654,7 +658,7 @@ DNS 与 failover 规则：`endpoint_resolve()` 必须保留所有 A/AAAA 结果�
 2. **严格单向 Probe 口径（不混入 `PATH_PONG`）**：
    - A **仅在发送 `PATH_PING` 时**（通过 `send_ctx_t.mode = SEND_MODE_PIN_PATH, is_ping = true`）递增该路径的 `tx_probe`；发送 `PATH_PONG` 时 `is_ping = false`，**绝不递增 `tx_probe`**；
    - B **仅在收到 `PATH_PING` 时**（通过 `current_recv_ctx` 定位到达通道 `ch`）递增 `ch->rx_probe` 并绑定 `ch->remote_tx_path_id = ping.path_id`；收到 `PATH_PONG` **绝不递增 `rx_probe`**；
-   - PING 载荷中的 `path_id` 属于发起方的出向路径命名空间，不能作为接收方本地 `pinned_path_id` 使用。`recv_ctx_reverse_path()` 按 `kind + envelope` 生成本地反向路径 Adapter：UDP direct 用原接收 socket 与已验证源地址发原始 SPTPS datagram；UDP relay 保存直接 relay peer，并按现有 relay 封装语义设置 `to_id = relay_peer->id`、`from_id = myself->id` 后封装 `to_id | from_id | datagram` 发往 relay；TDC1 使用同一活跃 `datachannel_t`，设置端到端本地/远端 ID 并重建 `kind=0` 帧（`to_id | from_id | datagram`）；meta/REQ_KEY(200) 无可用反向数据路径时返回不可回发。各 Adapter 必须设置正确的本地/远端节点 ID，不得把 relay peer 当端到端 peer。若不可回发，仍将已认证新 PING 计入其实际到达路径 `rx_probe`（这是单向到达测量），记录 `pong_unreplyable`，不发 PONG 且不增加任何路径 `tx_probe`。PONG 载荷 `path_id` 回显 PING 的远端路径 ID；本地 `pinned_path_id` 则来自反向 Adapter，两者属于不同命名空间。
+   - PING 载荷中的 `path_id` 属于发起方出向路径命名空间，不能作为本地 `pinned_path_id`。`recv_ctx_reverse_path()` 按 `kind + envelope` 构造 Adapter，并由 `mp_register_reverse_path()` 映射到本地 path table：UDP direct 使用现有发送规则；若所选 relay 支持 relay header，必须按现有 `send_sptps_data()` 语义封装 `nullid | myself->id | datagram`（direct flag）；UDP relay 经 relay 转发时封装 `final_to_id | myself->id | datagram`，其中 `final_to_id` 是最终端到端接收者 ID，绝不是 `relay_peer->id`。经 relay 的回复仍须满足当前路由/MTU/relay 能力选择规则，不能只凭入站源地址把来源当作最终 peer。TDC1 使用同一活跃 `datachannel_t`，设置端到端 to/from ID 并重建 `kind=0` 帧。meta 路径（path_id=10）可通过已验证 `recv_ctx` 保存的 meta connection/nexthop Adapter 回发控制 PONG；若连接无效才标记不可回发。若不可回发，仍将已认证新 PING 计入实际到达路径 `rx_probe`（这是单向到达测量），记录 `pong_unreplyable`，不发 PONG且不增加任何路径 `tx_probe`。PONG 载荷 `path_id` 回显 PING 的远端路径 ID；本地 `pinned_path_id` 来自 Adapter 注册的 path ID，两者属于不同命名空间。
    - 探测频率：活跃 UDP 路径（近 2s 有数据发送）为 **`20 次/秒`（每 50ms，约 0.8 KB/s 开销）**；空闲 UDP 与 TCP 路径为 `2 次/秒`。`PATH_PING` 永不双发。
    - **`PATH_PING/PONG` 时间与序号语义**：`tx_time_us` 使用发送方 `CLOCK_MONOTONIC` 微秒时间；`PATH_PONG.echo_time_us` 必须**逐字节复制**对应 PING 的 `tx_time_us`，不得转换为接收方时钟；`hold_time_us` 是接收方从认证通过该 PING 到实际发出 PONG 的单调时钟差值（`u32` 微秒，溢出饱和）。发送方计算 `rtt_us = max(0, now_mono_us - echo_time_us - hold_time_us)`。`seq` 为发送方每路径独立递增的 `u16`，按模 `2^16` 环绕；仅当 `(path_id, seq)` 精确匹配一个未完成 PING 且 `echo_time_us` 一致时才接受 PONG，重复/迟到/未知 PONG 静默忽略。
 3. **`rx_epoch` 防止重连计数归零后永久忽略**：
@@ -756,7 +760,7 @@ $$
 - TCP 数据通道：有足够 PATH_PING 样本时使用对应方向的实测 loss；样本不足时按 `loss_unknown` 处理，不伪造 0% 丢包。若所有候选路径均 unknown，仅用 RTT/队列可用性作临时选择并限制为 `TCPProbeFloor`，取得有效样本后再纳入权重；
 - $C_i = \text{rate\_limit}_i$（UDP）或 $C_i = \max(\text{delivered\_rate}_i,\ \text{TCPProbeFloor})$（TCP，`TCPProbeFloor` 默认 `128 KB/s`）。
 
-**跨路径重排安全边界（P3 放行门槛）**：SPTPS 重放窗口以包序号计；flowlet 只能降低乱序概率，不能证明乱序包不会越出 replay window。令 `R` 为 replay window 可接受的最大序号跨度（包数），`Pmax` 为可同时选择路径的最大发送包速率（包/秒），`ΔRTTmax` 为调度路径间最大单向时延差上界，`Bburst` 为发送端允许的一次性突发包数，`M` 为实现/测量裕量，则必须满足不变量 `R >= ceil(Pmax * ΔRTTmax) + Bburst + M`。若运行时不能给出可信 `Pmax`/`ΔRTTmax` 上界，必须禁用跨路径并发（退化为单路径/PreferTCP），不能仅凭默认 1024 包窗口宣称安全。实现须在协商能力/配置变更时验证该不变量；超过窗口预算时动态增大 `ReplayWindow`（不超过实现上限），否则关闭多路径调度并观测 `reorder_guard_fallback`。验收须在速率与 RTT 差上界、最大突发边界处压力测试并确认无合法包被 replay window 拒绝。
+**跨路径重排安全边界（P3 放行门槛）**：SPTPS replay window 是接收端本地策略，发送端不能假设知道对端的 `ReplayWindow`。当前无能力协商/动态更新窗口机制，因此正式 P3 默认禁用跨路径并发，仅允许单路径调度。实验性本地多路径原型可在接收端配置窗口，并以同一发送端序号对应的数据包实际到达时刻直接测量最大到达时间差 `Δarrival_max`；PATH_PING/PONG 的 RTT 不能推出单向时延差，不能作为其替代。令 `R_local` 为本地 replay window 实际容纳的序号跨度，`Pmax` 为接收端观测到的序号速率上界，`Bburst` 为接收端观测到的最大突发包数，`M` 为裕量，实验原型仅在 `R_local >= ceil(Pmax * Δarrival_max) + Bburst + M` 且窗口内持续观测新鲜时允许并发；接收端通过认证 SPTPS 序号及本地单调到达时间直接统计序号跨度/乱序深度，不以探测 RTT 推导。必须先以单路径运行完成 warm-up 并获得足够样本；样本不足、任一量未知、测量过期、预算超过本地窗口，或实际乱序深度逼近窗口保护阈值时，立即退化单路径。此观测不是对未来网络时延的数学上界，实验原型不得声称任意网络条件下无损。`ReplayWindow` 只在 `sptps_start()` 时确定；运行中不得假设可无损扩容。未来若实现动态扩容，须定义并验证 bitmap 状态迁移（序号基准、旧窗口保留/清理、并发接收同步）以及双方能力协商/重协商后再启用。
 
 逐包分配（使用 `send_ctx_t` 中的 `{flow_hash, is_critical}`）：
 1. **关键小包**（TCP 纯 ACK、SYN/FIN/RST、DNS(53)、ICMP、明文长度 ≤ 128B）→ 优先走「RTT 最低且 loss 有效并低于 `UDPLossHigh`」的路径；有效 loss 超阈值的路径不作为单发首选。若无路径 loss 有效，按已知 RTT/队列选择并受 `UDPMinRate`/`TCPProbeFloor` 探测限速，不假定 loss 为零。若 `MultipathRedundant = small` 且最佳已测路径 loss 超阈值，在第二条可用路径再发一份（由 §6.1 `SPTPS_RECV_DUP` 去重；单向 `PATH_PING` 统计不受重复业务包偏置）。
@@ -871,7 +875,7 @@ PreferTCP = yes
 
 | 平台 | 注意事项 |
 |------|----------|
-| Linux | `SO_REUSEPORT`、`TCP_NOTSENT_LOWAT`、`TCP_INFO`、可用时 `SIOCOUTQNSD`、`SIOCOUTQ`、`TCP_CONGESTION`；各队列指标按 §4.3.4 区分未发送与未确认语义；重复四元组或 `TIME_WAIT` `connect()` 返回 `EADDRNOTAVAIL` |
+| Linux | `SO_REUSEPORT`、`TCP_NOTSENT_LOWAT`、`TCP_INFO`、可用时 `SIOCOUTQNSD`、`SIOCOUTQ`、`TCP_CONGESTION`；`SIOCOUTQ` 按合并发送队列口径解释（notsent + 未确认），不可拆称纯 unacked；重复四元组或 `TIME_WAIT` `connect()` 返回 `EADDRNOTAVAIL` |
 | Windows | 仅 `SO_REUSEADDR`，打洞时监听绑定具体内网 IP（§4.2）；`WSAEventSelect` 事件循环；无 `NOTSENT_LOWAT`，用 `SO_SNDBUF` + `SIO_IDEAL_SEND_BACKLOG_QUERY` |
 | macOS / BSD | 有 `SO_REUSEPORT`；macOS 有 `TCP_NOTSENT_LOWAT`；`TCP_INFO` 字段按平台适配 |
 | Android | Wi-Fi ↔ 移动网切换后 meta 重连重新请求 `TCP_ADDR_INFO` 并触发重建 |
@@ -917,9 +921,10 @@ PreferTCP = yes
 - `PKT_CTRL` 必选 TLV 缺失拒绝、单值 TLV 重复拒绝、未知 TLV 跳过、非零 `flags/reserved` 拒绝、>8 候选地址拒绝、IPv6 `fe80::/10` 过滤、`PATH_REPORT count == 0 || count > 16` 拒绝；
 - 打洞全序冲突状态机（含 `cur_init == peer`、双 `ACTIVE` 收敛、未知 `ACK` 静默忽略 vs `recent_local_sids` 发 `CANCEL`）；
 - `uint32_t` 计数器环绕与 `rx_epoch` 变更重对齐测试；
-- `PATH_PONG` 逐字节回显 `tx_time_us`、扣除 `hold_time_us`、`u16 seq` 环绕精确匹配及迟到/重复 PONG 忽略测试；验证 UDP direct 原始报文、UDP relay `to_id|from_id|datagram` 封装、TDC1 `kind=0` 封装均由 `recv_ctx_reverse_path()` 选择正确 Adapter；验证不可回发的已认证 PING 计入 `rx_probe`/`pong_unreplyable` 而不计 `tx_probe`，且不把远端 `path_id` 当成本地路径 ID。
+- `PATH_PONG` 逐字节回显 `tx_time_us`、扣除 `hold_time_us`、`u16 seq` 环绕精确匹配及迟到/重复 PONG 忽略测试；验证 UDP direct relay-capable peer 的线上封装 `nullid|from_id|datagram`（接收端剥离 nullid 后仍识别 direct）、UDP relay 的 `final_to_id|from_id|datagram`（`final_to_id` 为认证的端到端 peer 且不等于 `relay_peer->id`）、TDC1 `kind=0` 封装均由统一 path Adapter 生成；验证不可回发的已认证 PING 计入 `rx_probe`/`pong_unreplyable` 而不计 `tx_probe`，且不把远端 `path_id` 当成本地路径 ID。
 - `send_ctx`/`recv_ctx` 重入测试：作用域已占用时入口返回错误、不覆盖外层上下文，退出路径恢复槽位；覆盖正常返回及 SPTPS 回调失败。
-- P3 重排保护测试：验证 `ReplayWindow >= ceil(Pmax * ΔRTTmax) + Bburst + M` 的边界；上界缺失或超预算时调度器退化单路径，不让合法乱序包被重放窗口拒绝。
+- 首行/请求解析长度测试：每次追加前验证 `inbuf.len + incoming_len <= sizeof(inbuf)`；达到 `MAXBUFSIZE` 仍无完整行时立即拒绝/关闭，不截断后继续解析；恰好边界、超界与分片超界均覆盖，并把终止符/NUL 预留计入预算。
+- P3 重排保护测试：正式 P3 在无窗口协商/动态扩容时确认强制单路径；实验原型使用接收端实际序号到达时差验证 `R_local >= ceil(Pmax * Δarrival_max) + Bburst + M`；测量缺失/过期或超预算时退化单路径；禁止以 RTT 代替单向到达差或假设运行时可扩容 bitmap。
 - 滑窗冷启动与样本不足测试：`win_tx_1s < 10` 且 `win_tx_4s < 20` 时丢包率无效、不触发 AIMD 或 `degraded` 计数；仅快窗口有效时可触发突发降速但不得读取无效 `loss_4s`；窗口重置/epoch 变更后旧丢包率不得沿用；无效 loss 路径不得以零丢包参与权重或关键包首选。
 
 ### 12.2 netns 集成测试
@@ -952,7 +957,7 @@ tc qdisc add dev veth0 parent 30: handle 40: netem loss 10% delay 30ms
 | P1b：端口随机化 NAT 回落 & 4+ 节点 `AutoConnect = yes` | 回落到 `DC_ROLE_TRUNK_CLIENT` 不断流；`ConnectTo = center` 不被 AutoConnect 断开 |
 | P1c：UDP 限速 100 KB/s + `PreferTCP = yes` | `iperf3` 吞吐接近 TCP 链路能力，无 PING 超时与 bufferbloat |
 | P2：只放行 80/443 / 经 nginx 反代 | `ws://`/`wss://` 正常建 meta 与 `TDC1`，反代收到 `TCP_ADDR_INFO REQ` 回 `NONE` |
-| P3：UDP 限速 + 10% 丢包 + 数据通道中途重连 | `PATH_PING` 固定走目标路径且不混入 `PATH_PONG`；重连后 `rx_epoch` 变更自动重对齐不断流；80 样本滑窗稳定收敛 UDP 至 ~85 KB/s，其余溢出到 TCP；双发小包不触发重协商且不偏置丢包率；QoS 解除后按 `degraded` 退出条件恢复；按实测 `Pmax/ΔRTTmax/Bburst` 验证重放窗口不变量，缺上界时自动退化单路径 |
+| P3：UDP 限速 + 10% 丢包 + 数据通道中途重连 | `PATH_PING` 固定走目标路径且不混入 `PATH_PONG`；重连后 `rx_epoch` 变更自动重对齐不断流；80 样本滑窗稳定收敛 UDP 至 ~85 KB/s，其余溢出到 TCP；双发小包不触发重协商且不偏置丢包率；QoS 解除后按 `degraded` 退出条件恢复；按接收端实测 `Pmax/Δarrival_max/Bburst` 验证重放窗口不变量，缺观测或超预算时自动退化单路径 |
 
 ---
 
@@ -973,7 +978,7 @@ flowchart LR
 | **P1b** | `OPTION_TCPPUNCH`、端口复用与源 IP 绑定、`TIME_WAIT` 处理、`TCP_ADDR_INFO REQ/ANS/NONE`、`REQ_KEY SPTPS_CTRL(200)`、`PKT_CTRL` TLV 与全序冲突状态机、同时连接（`EADDRNOTAVAIL` + tarpit 有界配额） | `test_pathctl_tlv` + `tcp_punch.py` 全通过（20 次至少 19 次 ≤ 10s 打通） |
 | **P1c** | `PreferTCP = yes/no`、指数退避与映射变更重建、`tinc info`、Windows/macOS/Android 适配与文档 | UDP 限速 100 KB/s 场景吞吐达标 |
 | **P2** | 事件驱动 `transport_t`、`endpoint_t` 模型、RFC 6455、同端口递归嗅探、nginx 反代、TLS | `websocket.py` 通过 |
-| **P3** | 先做测量原型（`path_id` + `rx_epoch` + 单向 `PATH_PING` 双尺度滑窗 + `sptps` 重复包区分 + UDP AIMD）；跨路径并发仅在 replay-window 不变量有可信上界且通过压力测试后启用，否则保持单路径 | `multipath.py` 通过，含 §6.4 重排保护验收 |
+| **P3** | 先做测量原型（`path_id` + `rx_epoch` + 单向 `PATH_PING` 双尺度滑窗 + `sptps` 重复包区分 + UDP AIMD）；在双方窗口协商与运行时安全扩容机制实现前正式保持单路径，实验并发须满足接收端实测重排不变量 | `multipath.py` 通过，含 §6.4 重排保护验收 |
 | **P4** | `DataChannelStreams`（按 NAT 区分）、CDN 适配、可选重排与 FEC | 按需交付 |
 
 ---
