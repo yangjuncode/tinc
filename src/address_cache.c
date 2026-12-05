@@ -159,6 +159,14 @@ const sockaddr_t *get_recent_address(address_cache_t *cache) {
 
 		get_config_string(cache->cfg, &address);
 
+		/* ws:// / wss:// URL 不属于 raw 地址缓存路径（磁盘缓存保持仅 EP_RAW
+		   向下兼容）；它们由 endpoint 机制处理，此处跳过避免误当主机名解析。 */
+		if(!strncmp(address, "ws://", 5) || !strncmp(address, "wss://", 6)) {
+			free(address);
+			cache->cfg = lookup_config_next(cache->config_tree, cache->cfg);
+			continue;
+		}
+
 		char *space = strchr(address, ' ');
 
 		if(space) {

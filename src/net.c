@@ -400,6 +400,7 @@ static datachannel_sniff_result_t connection_sniff(connection_t *c) {
 
 		c->transport_ready = false;
 		c->sniff_state = 1;
+		c->ws_upgraded = true;
 		logger(DEBUG_CONNECTIONS, LOG_DEBUG, "WebSocket upgrade attempt from %s", c->hostname);
 		return DC_SNIFF_CONVERTED;
 	}

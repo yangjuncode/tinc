@@ -130,8 +130,54 @@ def test_wrong_path_404(ctx: Test) -> None:
     log.info("wrong path correctly rejected with 404 camouflage")
 
 
+def count_log(node: Tinc, text: str) -> int:
+    try:
+        with open(node.sub("log"), encoding="utf-8", errors="replace") as logfile:
+            return logfile.read().count(text)
+    except FileNotFoundError:
+        return 0
+
+
+def test_tdc1_over_ws(ctx: Test) -> None:
+    """meta 为 ws 时数据通道同样经 ws 建立并承载流量（同端口递归分发）。"""
+    foo = init_node(ctx, IP_A, "set WebSocketPath /tinc")
+    bar = init_node(ctx, IP_B)
+
+    foo.add_script(bar.script_up)
+    start_node(foo)
+    cmd.exchange(foo, bar)
+    set_ws_address(bar, foo, foo._port, "/tinc")
+    bar.add_script(foo.script_up)
+    bar.cmd("add", "ConnectTo", foo.name)
+    start_node(bar)
+    foo[bar.script_up].wait()
+    bar[foo.script_up].wait()
+
+    # meta + TDC1 各一次升级：同端口递归嗅探分发两条 ws 连接。
+    deadline = time.monotonic() + 10.0
+    while time.monotonic() < deadline:
+        if count_log(foo, "WebSocket upgrade attempt") >= 2:
+            break
+        time.sleep(0.1)
+    else:
+        raise AssertionError("expected >=2 WebSocket upgrades (meta + TDC1)")
+
+    # 客户端见证 dc 的 ws 升级完成并建立 trunk 数据通道。
+    wait_for_log(bar, "Data channel WebSocket upgrade", timeout=8.0)
+    wait_for_log(bar, "Established trunk-client data channel", timeout=8.0)
+    wait_for_log(foo, "Established trunk-server data channel", timeout=8.0)
+
+    assert ext.ping(IP_B, foo.name)
+    wait_for_log(foo, "via TDC1", timeout=8.0)
+
+    log.info("TDC1 over WebSocket established and carries traffic")
+
+
 with Test("WebSocket meta upgrade") as context:
     test_meta_over_ws(context)
+
+with Test("TDC1 over WebSocket") as context:
+    test_tdc1_over_ws(context)
 
 with Test("WebSocket wrong path 404") as context:
     test_wrong_path_404(context)

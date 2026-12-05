@@ -19,10 +19,13 @@
 
 #include "system.h"
 #include "transport.h"
+#include "websocket.h"
 
 #include <inttypes.h>
 
 #include "datachannel.h"
+#include "endpoint.h"
+#include "netutl.h"
 #include "tcppunch.h"
 #include "conf.h"
 #include "control_common.h"
@@ -1249,6 +1252,22 @@ static void dc_handle_io_inner(datachannel_t *dc, int flags) {
 			return;
 		}
 
+		if(dc->transport && !transport_handshake_done(dc->transport)) {
+			tr_result_t tr = transport_handshake_step(dc->transport);
+
+			if(tr == TR_ERR || tr == TR_EOF) {
+				dc_close(dc, "WebSocket upgrade failed");
+				return;
+			}
+
+			if(!transport_handshake_done(dc->transport)) {
+				dc_update_io(dc);
+				return;
+			}
+
+			logger(DEBUG_CONNECTIONS, LOG_DEBUG, "Data channel WebSocket upgrade to %s completed", dc->peer_name);
+		}
+
 		logger(DEBUG_CONNECTIONS, LOG_DEBUG, "Data channel socket to %s connected, sending TDC1 preamble", dc->peer_name);
 		dc->state = DC_WAIT_RESPONSE;
 		dc->deadline = now.tv_sec + 5;
@@ -1398,6 +1417,21 @@ static void dc_start_peer(node_t *peer, datachannel_role_t role) {
 	dc->peer = peer;
 	dc->peer_key = peer->ecdsa;
 	dc->peer_id = peer->id;
+
+	/* meta 连接本身经 ws 时，数据通道同样走 ws（防火墙后 only-80/443 场景）。
+	   复用 meta 连接的 host/path；ws 升级完成后才发送 TDC1 前导行。 */
+	if(peer->connection->ep_scheme == EP_WS && peer->connection->ep_host) {
+		char *port = NULL;
+		sockaddr2str(&target, NULL, &port);
+		transport_t *raw = transport_raw_new(fd);
+		dc->transport = transport_ws_client_new(raw, peer->connection->ep_host, port ? port : "80",
+		                                        peer->connection->ep_path ? peer->connection->ep_path : "/", NULL, NULL);
+		free(port);
+
+		if(websocket_ping_interval > 0) {
+			transport_ws_set_ping_interval(dc->transport, websocket_ping_interval);
+		}
+	}
 	dc_copy_name(dc->peer_name, sizeof(dc->peer_name), peer->name);
 	dc->deadline = now.tv_sec + 5;
 	io_add(&dc->io, dc_handle_io, dc, fd, IO_READ | IO_WRITE);

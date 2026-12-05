@@ -10,6 +10,7 @@
 #include "connection.h"
 #include "logger.h"
 #include "net.h"
+#include "endpoint.h"
 #include "netutl.h"
 #include "node.h"
 #include "pathctl.h"
@@ -252,12 +253,18 @@ static bool sockaddr_ip_bytes(const sockaddr_t *sa, int *family, uint8_t ip[16])
 }
 
 static bool connection_is_inbound_raw_tcp(const connection_t *c) {
-	/* P1b 尚无 WS/TLS 分层；入站 accept 连接即直连 raw TCP。出站连接的对端地址不是 NAT 观测结果。 */
-	return c && !c->outgoing && c->socket >= 0;
+	/* ws 升级连接可能是反代入源（设计 §5.3：经反代入站收到 REQ 回 NONE），
+	   服务器无法可靠区分直连 ws 与反代 ws，保守起见一律不采信其观测地址。 */
+	return c && !c->outgoing && !c->ws_upgraded && c->socket >= 0;
 }
 
 void tcppunch_meta_connected(connection_t *c) {
 	if(!tcppunch_enabled() || !c || !c->node || !c->outgoing || proxytype != PROXY_NONE) {
+		return;
+	}
+
+	if(c->ep_scheme == EP_WS || c->ep_scheme == EP_WSS) {
+		/* ws/wss 出站的 NAT 观测语义未定义（可能对端经反代），不请求 TCP_ADDR_INFO。 */
 		return;
 	}
 
