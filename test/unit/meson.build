@@ -62,6 +62,12 @@ tests = {
   'transport': {
     'code': 'test_transport.c',
   },
+  'wsframe': {
+    'code': 'test_wsframe.c',
+  },
+  'endpoint': {
+    'code': 'test_endpoint.c',
+  },
   'proxy': {
     'code': 'test_proxy.c',
   },
