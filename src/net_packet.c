@@ -704,12 +704,22 @@ void receive_sptps_datagram(node_t *from, node_t *to, const uint8_t *data, size_
 	}
 
 	if(!consumed) {
+		/* §6.4：replay-window 拒绝事件计入重排观测（10s 内判 REQUIRE_SINGLE）。 */
+		if(rinfo.reason == SPTPS_RECV_REASON_REPLAY_WINDOW) {
+			mp_reorder_observe(from, 0, true);
+		}
+
 		if(from->last_req_key < now.tv_sec - 10) {
 			logger(DEBUG_PROTOCOL, LOG_ERR, "Failed to decode SPTPS datagram from %s (%s), restarting SPTPS", from->name, from->hostname);
 			send_req_key(from);
 		}
 
 		return;
+	}
+
+	/* §6.4：认证通过且非重复的记录（业务与控制共享序号空间）更新重排观测。 */
+	if(rinfo.result == SPTPS_RECV_OK && rinfo.seqno_valid) {
+		mp_reorder_observe(from, rinfo.seqno, false);
 	}
 
 	send_mtu_info(myself, from, MTU);

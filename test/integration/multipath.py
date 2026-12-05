@@ -93,6 +93,17 @@ def test_probe_and_report(ctx: Test) -> None:
     check.true("rtt=" in out)
     check.true("rx_epoch=" in out)
 
+    # §6.4 重排反馈：健康网络下单路径无乱序，样本充足后对端反馈应收敛为 OK(1)。
+    deadline = time.monotonic() + 15.0
+    while time.monotonic() < deadline:
+        out = dump_paths(foo)
+        if "verdict=1" in out:
+            break
+        time.sleep(0.5)
+    else:
+        raise AssertionError(f"expected reorder verdict OK(1) in healthy network, got: {out!r}")
+
+    log.info("reorder feedback converged to OK: %s", out.strip())
     log.info("multipath measurement prototype active on UDP direct path")
 
 

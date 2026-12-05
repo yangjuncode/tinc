@@ -12,6 +12,7 @@
 #include "conf.h"
 #include "logger.h"
 #include <math.h>
+#include <string.h>
 
 #include "multipath.h"
 #include "net.h"
@@ -20,6 +21,8 @@
 #include "protocol.h"
 #include "splay_tree.h"
 #include "xalloc.h"
+
+extern unsigned replaywin; /* net_packet.c：重放窗口（字节数），rx_window = replaywin*8 */
 
 bool multipath_enabled = true;
 int udp_loss_high = 5;
@@ -68,6 +71,8 @@ static mp_node_state_t *mp_state_ensure(node_t *n) {
 	return mp_state(n);
 }
 
+static void mp_reorder_reset(mp_reorder_observer_t *ob);
+
 void multipath_node_reset(node_t *n) {
 	/* SPTPS 会话重建：报告序列/基线清零，到达通道换新代际（设计 §6.2）。 */
 	mp_node_state_t *st = mp_state_ensure(n);
@@ -89,6 +94,7 @@ void multipath_node_reset(node_t *n) {
 	memset(st->udp.outstanding, 0, sizeof(st->udp.outstanding));
 	st->udp.loss_1s_valid = false;
 	st->udp.loss_4s_valid = false;
+	mp_reorder_reset(&st->reorder);   /* §6.4：会话重建重置整个重排观测器 */
 }
 
 void mp_note_data_tx(node_t *n) {
@@ -246,6 +252,170 @@ void mp_handle_pong(node_t *from, uint8_t path_id, uint16_t seq, uint64_t echo_t
 }
 
 
+
+/* ---- §6.4 节点级入向重排观测 ---- */
+
+#define MP_REORDER_WINDOW_US 4000000   /* 4s 滑窗 */
+#define MP_REORDER_BUCKETS 8           /* 8 x 500ms */
+#define MP_REORDER_BUCKET_US (MP_REORDER_WINDOW_US / MP_REORDER_BUCKETS)
+
+/* 会话重建/重置时清零观测器；rx_window 固定为 replaywin*8（replaywin==0 表示管理员禁用重放保护）。 */
+static void mp_reorder_reset(mp_reorder_observer_t *ob) {
+	memset(ob, 0, sizeof(*ob));
+	ob->rx_window_packets = replaywin * 8;
+	ob->margin_packets = ob->rx_window_packets / 8;
+
+	if(ob->margin_packets < 32) {
+		ob->margin_packets = 32;
+	}
+
+	ob->just_reset = true;
+}
+
+/* 桶轮换：按当前时间推进 cur，清除过期桶。 */
+static void mp_reorder_roll(mp_reorder_observer_t *ob, uint64_t now) {
+	if(!ob->bucket_start_us) {
+		ob->bucket_start_us = now;
+		return;
+	}
+
+	while(now - ob->bucket_start_us >= MP_REORDER_BUCKET_US) {
+		ob->bucket_start_us += MP_REORDER_BUCKET_US;
+		ob->cur = (ob->cur + 1) % MP_REORDER_BUCKETS;
+		memset(&ob->bucket[ob->cur], 0, sizeof(ob->bucket[ob->cur]));
+	}
+}
+
+/* §6.4 重排观测更新。seqno 为认证通过且非重复的序号；replay_reject 表示窗口拒绝事件。 */
+void mp_reorder_observe(node_t *from, uint32_t seqno, bool replay_reject) {
+	if(!multipath_enabled || !from) {
+		return;
+	}
+
+	mp_node_state_t *st = mp_state_ensure(from);
+	mp_reorder_observer_t *ob = &st->reorder;
+
+	if(!ob->rx_window_packets && !ob->just_reset) {
+		mp_reorder_reset(ob);
+	}
+
+	uint64_t now = mp_now_us();
+
+	if(replay_reject) {
+		ob->last_reject_us = now;
+		return;
+	}
+
+	mp_reorder_roll(ob, now);
+
+	/* 首个样本初始化 highest_seq。 */
+	if(!ob->highest_valid) {
+		ob->highest_seq = seqno;
+		ob->highest_valid = true;
+		ob->last_arrival_us = now;
+		ob->just_reset = false;
+	} else {
+		/* 模 2^32 序列比较：seqno 更新则推进 highest。 */
+		uint32_t fwd = seqno - ob->highest_seq;   /* 模运算：seqno 领先量 */
+
+		if(fwd > 0 && fwd < 0x80000000U) {
+			ob->highest_seq = seqno;
+			ob->last_arrival_us = now;
+		} else {
+			uint32_t lag = ob->highest_seq - seqno;   /* 模运算：落后量 */
+
+			if(lag > 0 && lag < 0x80000000U) {
+				/* 乱序事件：序号滞后与到达间隔（相对 highest 到达时刻，诊断口径）。 */
+				if(lag > ob->bucket[ob->cur].max_lag) {
+					ob->bucket[ob->cur].max_lag = lag;
+				}
+
+				uint32_t gap = (uint32_t)(now - ob->last_arrival_us);
+
+				if(gap > ob->bucket[ob->cur].max_gap_us) {
+					ob->bucket[ob->cur].max_gap_us = gap;
+				}
+			}
+		}
+	}
+
+	ob->bucket[ob->cur].count++;
+}
+
+/* 滑窗聚合。 */
+static void mp_reorder_window(mp_reorder_observer_t *ob, uint32_t *count, uint32_t *max_lag, uint32_t *max_gap) {
+	uint32_t c = 0, l = 0, g = 0;
+
+	for(unsigned int i = 0; i < MP_REORDER_BUCKETS; i++) {
+		c += ob->bucket[i].count;
+
+		if(ob->bucket[i].max_lag > l) {
+			l = ob->bucket[i].max_lag;
+		}
+
+		if(ob->bucket[i].max_gap_us > g) {
+			g = ob->bucket[i].max_gap_us;
+		}
+	}
+
+	*count = c;
+	*max_lag = l;
+	*max_gap = g;
+}
+
+/* §6.4 verdict 判定优先级：
+   replaywin==0 / 近 10s 窗口拒绝 / lag+margin >= window*3/4 → REQUIRE_SINGLE；
+   样本不足或刚重置 → UNKNOWN；
+   lag+margin <= window/2 → OK；其余 → UNKNOWN。 */
+static uint8_t mp_reorder_verdict(mp_reorder_observer_t *ob, uint64_t now,
+                                  uint32_t *count, uint32_t *max_lag, uint32_t *max_gap) {
+	mp_reorder_roll(ob, now);
+	mp_reorder_window(ob, count, max_lag, max_gap);
+
+	uint32_t window = ob->rx_window_packets;
+
+	if(!window) {
+		return PATHCTL_REORDER_REQUIRE_SINGLE;   /* replaywin==0：禁用重放保护 */
+	}
+
+	if(ob->last_reject_us && now - ob->last_reject_us < 10000000) {
+		return PATHCTL_REORDER_REQUIRE_SINGLE;
+	}
+
+	if((uint64_t)*max_lag + ob->margin_packets >= (uint64_t)window * 3 / 4) {
+		return PATHCTL_REORDER_REQUIRE_SINGLE;
+	}
+
+	if(*count < 20 || ob->just_reset) {
+		return PATHCTL_REORDER_UNKNOWN;
+	}
+
+	if((uint64_t)*max_lag + ob->margin_packets <= (uint64_t)window / 2) {
+		return PATHCTL_REORDER_OK;
+	}
+
+	return PATHCTL_REORDER_UNKNOWN;
+}
+
+/* §6.4 实验跨路径放行门槛（发送侧）：新鲜（<=3 报告周期≈1.5s）且 verdict==OK。 */
+bool mp_reorder_allows_experimental(node_t *n) {
+	if(!multipath_enabled || !n) {
+		return false;
+	}
+
+	mp_node_state_t *st = mp_state(n);
+
+	if(!st || !st->peer_verdict_us) {
+		return false;
+	}
+
+	if(mp_now_us() - st->peer_verdict_us > 1500000) {
+		return false;
+	}
+
+	return st->peer_verdict == PATHCTL_REORDER_OK;
+}
+
 /* ---- §6.3 UDP AIMD 速率控制 ---- */
 
 /* 每收到一次有效 PATH_REPORT 调用。严格按设计 §6.3 伪代码：
@@ -376,7 +546,22 @@ static void mp_send_report(node_t *n, mp_node_state_t *st) {
 		.rx_dup = st->rx_udp.rx_dup,
 	};
 
-	uint8_t wire[128];
+	/* §6.4：REORDER 反馈与承载 REPORT 同 report_seq（接收方据此校验一致性）。 */
+	mp_reorder_observer_t *ob = &st->reorder;
+	uint64_t nowus = mp_now_us();
+	uint32_t count = 0, max_lag = 0, max_gap = 0;
+	uint8_t verdict = mp_reorder_verdict(ob, nowus, &count, &max_lag, &max_gap);
+
+	msg.has_path_reorder = true;
+	msg.reorder_report_seq = msg.report_seq;
+	msg.rx_window_packets = ob->rx_window_packets;
+	msg.sample_count = count;
+	msg.max_seq_lag = max_lag;
+	msg.max_arrival_gap_us = max_gap;
+	msg.margin_packets = ob->margin_packets;
+	msg.reorder_verdict = verdict;
+
+	uint8_t wire[256];
 	int len = pathctl_format_message(&msg, wire, sizeof(wire));
 
 	if(len <= 0) {
@@ -486,6 +671,13 @@ void mp_handle_report(node_t *from, const void *vmsg) {
 		p->last_aimd_us = now;
 		mp_aimd_update(p, dt);
 	}
+
+	/* §6.4 REORDER 反馈：report_seq 必须匹配承载 REPORT，否则忽略。 */
+	if(msg->has_path_reorder && msg->reorder_report_seq == msg->report_seq) {
+		st->peer_verdict = msg->reorder_verdict;
+		st->peer_verdict_us = mp_now_us();
+		st->peer_rx_window = msg->rx_window_packets;
+	}
 }
 
 /* ---- 周期驱动 ---- */
@@ -527,12 +719,13 @@ int mp_dump_path(node_t *n, char *buf, int buflen) {
 
 	mp_path_state_t *p = &st->udp;
 	return snprintf(buf, (size_t)buflen,
-	                "udp-direct path_id=%u tx_probe=%u rtt=%.1fms loss1s=%s%.1f%% loss4s=%s%.1f%% rate=%luB/s rx_epoch=%u",
+	                "udp-direct path_id=%u tx_probe=%u rtt=%.1fms loss1s=%s%.1f%% loss4s=%s%.1f%% rate=%luB/s rx_epoch=%u limit=%s degraded=%u verdict=%u rxwin=%u",
 	                p->path_id, p->tx_probe, p->srtt_us / 1000.0,
 	                p->loss_1s_valid ? "" : "n/a:", p->loss_1s * 100,
 	                p->loss_4s_valid ? "" : "n/a:", p->loss_4s * 100,
 	                (unsigned long)p->delivered_rate, st->rx_udp.rx_epoch,
-	                p->rate_limit ? "on" : "off", p->degraded ? 1 : 0);
+	                p->rate_limit ? "on" : "off", p->degraded ? 1 : 0,
+	                st->peer_verdict_us ? st->peer_verdict : 0, st->peer_rx_window);
 }
 
 void multipath_init(void) {

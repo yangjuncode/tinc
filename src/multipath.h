@@ -80,6 +80,26 @@ typedef struct mp_rx_channel_t {
 	uint32_t rx_dup;
 } mp_rx_channel_t;
 
+/* §6.4 节点级入向重排观测器：整个入向 SPTPS 序号空间，4s 滑窗（8x500ms 桶）。 */
+typedef struct mp_reorder_observer_t {
+	struct {
+		uint32_t count;         /* 桶内认证非重复样本数 */
+		uint32_t max_lag;       /* 桶内最大序号滞后 */
+		uint32_t max_gap_us;    /* 桶内最大乱序到达间隔（诊断） */
+	} bucket[8];
+	unsigned int cur;               /* 当前桶 */
+	uint64_t bucket_start_us;
+	uint32_t highest_seq;
+	bool highest_valid;
+	bool just_reset;                /* 重置后首个样本前 verdict 只能 UNKNOWN */
+	uint32_t rx_window_packets;     /* replaywin * 8，会话建立时固定；0=replaywin 禁用 */
+	uint32_t margin_packets;
+	uint64_t last_reject_us;        /* 最近 replay-window 拒绝单调时间 */
+	uint32_t last_seq;              /* 上一样本序号（arrival gap 计算） */
+	uint64_t last_arrival_us;
+	bool last_valid;
+} mp_reorder_observer_t;
+
 typedef struct mp_node_state_t {
 	mp_path_state_t udp;            /* path_id 0：UDP direct 出向测量 */
 	mp_rx_channel_t rx_udp;         /* UDP direct 到达通道计数 */
@@ -87,6 +107,12 @@ typedef struct mp_node_state_t {
 	uint64_t last_probe_us;
 	uint64_t last_report_us;
 	uint64_t last_data_tx_us;       /* 活跃判定：近 2s 有数据发送 */
+	mp_reorder_observer_t reorder;  /* 入向重排观测（本节点接收自该 peer 的方向） */
+
+	/* §6.4 对端反馈（发送侧门控输入）：最近一次有效 REORDER verdict。 */
+	uint8_t peer_verdict;           /* PATHCTL_REORDER_* */
+	uint64_t peer_verdict_us;       /* 接收单调时间；超过 3 报告周期为过期 */
+	uint32_t peer_rx_window;
 } mp_node_state_t;
 
 extern bool multipath_enabled;
@@ -125,6 +151,14 @@ void multipath_periodic(void);
 
 /* 观测：dump 单节点测量状态到缓冲。 */
 int mp_dump_path(struct node_t *n, char *buf, int buflen);
+
+/* §6.4 实验跨路径放行门槛：对端反馈新鲜（<=1.5s）且 verdict==OK 才返回 true。
+   反馈缺失/过期/UNKNOWN/REQUIRE_SINGLE 一律退回单路径（必要条件，非充分）。 */
+bool mp_reorder_allows_experimental(struct node_t *n);
+
+/* §6.4 重排观测：认证非重复记录到达时更新（业务与控制共用序号空间）。
+   replay_reject=true 表示 sptps 因 replay-window 拒绝（10s 内影响 verdict）。 */
+void mp_reorder_observe(struct node_t *from, uint32_t seqno, bool replay_reject);
 
 /* §6.3 令牌桶准入：UDP 数据报发送前调用。限额未激活/测量关闭时总是准入。
    准入失败置 bucket_exhausted_in_period。 */
