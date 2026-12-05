@@ -63,7 +63,9 @@ size_t ws_frame_build(uint8_t *out, size_t cap, uint8_t opcode, bool fin,
 	return pos + payload_len;
 }
 
-bool ws_frame_parse(uint8_t *buf, size_t len, ws_frame_t *frame, bool *incomplete) {
+/* max_payload：声明长度一从头部分辨出来即与之比较（不待整帧到齐），超限即协议错误，
+   防止对端用超大声明长度诱导接收方无界缓冲。 */
+bool ws_frame_parse(uint8_t *buf, size_t len, size_t max_payload, ws_frame_t *frame, bool *incomplete) {
 	*incomplete = false;
 
 	if(len < 2) {
@@ -74,6 +76,17 @@ bool ws_frame_parse(uint8_t *buf, size_t len, ws_frame_t *frame, bool *incomplet
 	frame->fin = (buf[0] & 0x80) != 0;
 	frame->opcode = buf[0] & 0x0f;
 	frame->masked = (buf[1] & 0x80) != 0;
+
+	/* RFC 6455 §5.2：RSV1-3 必须为 0（未协商扩展时）。 */
+	if(buf[0] & 0x70) {
+		return false;
+	}
+
+	/* RFC 6455 §5.2：仅 0x0/0x1/0x2/0x8/0x9/0xa 为已定义 opcode，其余保留。 */
+	if(!((frame->opcode <= 0x2) || (frame->opcode >= 0x8 && frame->opcode <= 0xa))) {
+		return false;
+	}
+
 	uint64_t payload_len = buf[1] & 0x7f;
 	size_t pos = 2;
 
@@ -98,6 +111,11 @@ bool ws_frame_parse(uint8_t *buf, size_t len, ws_frame_t *frame, bool *incomplet
 		}
 
 		pos = 10;
+	}
+
+	/* 声明长度上限：头部齐全即判定，避免为永不完整的超大帧持续缓冲。 */
+	if(payload_len > max_payload) {
+		return false;
 	}
 
 	/* 控制帧限制：长度 ≤125 且不得分片（RFC 6455 §5.5）。 */

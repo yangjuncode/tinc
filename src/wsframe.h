@@ -32,8 +32,9 @@ size_t ws_frame_build(uint8_t *out, size_t cap, uint8_t opcode, bool fin,
                       const uint8_t mask_key[4], const void *payload, size_t payload_len);
 
 /* 解析一帧。返回 true 表示完整帧可用；incomplete==true 表示数据不足需要更多字节；
-   出错返回 false 且 incomplete==false。mask 帧原位去 mask（写回 buf）。 */
-bool ws_frame_parse(uint8_t *buf, size_t len, ws_frame_t *frame, bool *incomplete);
+   出错返回 false 且 incomplete==false。mask 帧原位去 mask（写回 buf）。
+   max_payload：声明长度超过该值即协议错误（头部齐全即判定，不待整帧到齐）。 */
+bool ws_frame_parse(uint8_t *buf, size_t len, size_t max_payload, ws_frame_t *frame, bool *incomplete);
 
 /* 计算 Sec-WebSocket-Accept：base64(sha1(key + GUID))。out 至少 29 字节。 */
 void ws_accept_key(const char *sec_key, char out[29]);

@@ -8,6 +8,7 @@
 #include "system.h"
 
 #include <ctype.h>
+#include <stdarg.h>
 
 #include "event.h"
 #include "list.h"
@@ -154,11 +155,32 @@ static int ws_want_events(transport_t *t) {
 
 /* ---- 握手构造 ---- */
 
+/* 追加格式化文本到定长缓冲。截断或错误返回 false（len 保持原值语义不再可靠，调用方应整体放弃）。 */
+static bool ws_req_append(char *req, size_t cap, size_t *len, const char *fmt, ...) {
+	if(*len >= cap) {
+		return false;
+	}
+
+	va_list ap;
+	va_start(ap, fmt);
+	int n = vsnprintf(req + *len, cap - *len, fmt, ap);
+	va_end(ap);
+
+	/* vsnprintf 截断时返回“本应写入”长度：>= 剩余容量即视为溢出，拒绝继续。 */
+	if(n < 0 || (size_t)n >= cap - *len) {
+		return false;
+	}
+
+	*len += (size_t)n;
+	return true;
+}
+
 static void ws_build_client_request(transport_t *t, const char *host, const char *port,
                                     const char *path, const char *host_header, list_t *extra_headers) {
 	ws_priv_t *p = t->priv;
 	char req[2048];
-	int len = 0;
+	size_t len = 0;
+	bool ok = true;
 
 	ws_generate_key(p->key);
 
@@ -167,25 +189,39 @@ static void ws_build_client_request(transport_t *t, const char *host, const char
 	bool literal_v6 = hostval && strchr(hostval, ':') && hostval[0] != '[';
 
 	if(literal_v6) {
-		len += snprintf(req + len, sizeof(req) - len, "GET %s HTTP/1.1\r\nHost: [%s]", path, hostval);
+		ok = ws_req_append(req, sizeof(req), &len, "GET %s HTTP/1.1\r\nHost: [%s]", path, hostval);
 	} else {
-		len += snprintf(req + len, sizeof(req) - len, "GET %s HTTP/1.1\r\nHost: %s", path, hostval ? hostval : "");
+		ok = ws_req_append(req, sizeof(req), &len, "GET %s HTTP/1.1\r\nHost: %s", path, hostval ? hostval : "");
 	}
 
-	if(!default_port && !(host_header && *host_header)) {
-		len += snprintf(req + len, sizeof(req) - len, ":%s", port);
+	if(ok && !default_port && !(host_header && *host_header)) {
+		ok = ws_req_append(req, sizeof(req), &len, ":%s", port);
 	}
 
-	len += snprintf(req + len, sizeof(req) - len,
-	                "\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: %s\r\nSec-WebSocket-Version: 13\r\n", p->key);
+	if(ok) {
+		ok = ws_req_append(req, sizeof(req), &len,
+		                   "\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: %s\r\nSec-WebSocket-Version: 13\r\n", p->key);
+	}
 
-	if(extra_headers) {
+	if(ok && extra_headers) {
 		for list_each(char, hdr, extra_headers) {
-			len += snprintf(req + len, sizeof(req) - len, "%s\r\n", hdr);
+			if(!(ok = ws_req_append(req, sizeof(req), &len, "%s\r\n", hdr))) {
+				break;
+			}
 		}
 	}
 
-	len += snprintf(req + len, sizeof(req) - len, "\r\n");
+	if(ok) {
+		ok = ws_req_append(req, sizeof(req), &len, "\r\n");
+	}
+
+	if(!ok) {
+		/* 配置过长无法构造合法请求：直接置握手失败，绝不发送截断/越界内容。 */
+		logger(DEBUG_CONNECTIONS, LOG_WARNING, "WebSocket client request too long, refusing to connect");
+		p->hstate = WS_H_FAILED;
+		return;
+	}
+
 	buffer_add(&p->hwrite, req, len);
 }
 
@@ -458,14 +494,16 @@ static tr_result_t ws_handshake_step(transport_t *t) {
 
 /* ---- 数据流 ---- */
 
-/* 处理一个完整数据帧（payload 已去 mask），把数据放入 deliver。 */
-static void ws_deliver_frame(transport_t *t, const ws_frame_t *frame) {
+/* 处理一个完整数据帧（payload 已去 mask），把数据放入 deliver。
+   返回 false 表示协议错误（RFC 6455 §5.4 应关闭连接）。 */
+static bool ws_deliver_frame(transport_t *t, const ws_frame_t *frame) {
 	ws_priv_t *p = t->priv;
 
 	if(frame->opcode == WS_OP_BIN || frame->opcode == WS_OP_TEXT) {
 		if(p->in_frag) {
-			/* 协议错误：新消息打断未完成分片。按失败处理由调用方关闭。 */
-			return;
+			/* 协议错误：新消息打断未完成分片。 */
+			logger(DEBUG_CONNECTIONS, LOG_WARNING, "WebSocket new message interrupts fragmented message");
+			return false;
 		}
 
 		if(frame->fin) {
@@ -476,7 +514,14 @@ static void ws_deliver_frame(transport_t *t, const ws_frame_t *frame) {
 		}
 	} else if(frame->opcode == WS_OP_CONT) {
 		if(!p->in_frag) {
-			return;
+			logger(DEBUG_CONNECTIONS, LOG_WARNING, "WebSocket continuation frame without fragmented message");
+			return false;
+		}
+
+		/* 分片聚合总量同样受单消息上限约束，防止对端用无限分片耗尽内存。 */
+		if(p->frag.len - p->frag.offset + frame->payload_len > WS_MAX_FRAME) {
+			logger(DEBUG_CONNECTIONS, LOG_WARNING, "WebSocket fragmented message too large");
+			return false;
 		}
 
 		buffer_add(&p->frag, (const char *)frame->payload, frame->payload_len);
@@ -487,6 +532,8 @@ static void ws_deliver_frame(transport_t *t, const ws_frame_t *frame) {
 			buffer_clear(&p->frag);
 		}
 	}
+
+	return true;
 }
 
 /* 从 rx 解析帧，驱动控制帧响应与数据交付。返回 false 表示协议错误。 */
@@ -503,8 +550,9 @@ static bool ws_process_frames(transport_t *t) {
 		ws_frame_t frame;
 		bool incomplete = false;
 
-		/* ws_frame_parse 原位去 mask，需要可写拷贝：直接在 rx 缓冲上解析。 */
-		if(!ws_frame_parse((uint8_t *)p->rx.data + p->rx.offset, avail, &frame, &incomplete)) {
+		/* ws_frame_parse 原位去 mask，需要可写拷贝：直接在 rx 缓冲上解析。
+		   max_payload 使超大声明长度在头部齐全时即被拒绝，rx 缓冲因此有界。 */
+		if(!ws_frame_parse((uint8_t *)p->rx.data + p->rx.offset, avail, WS_MAX_FRAME, &frame, &incomplete)) {
 			if(incomplete) {
 				return true;
 			}
@@ -513,8 +561,15 @@ static bool ws_process_frames(transport_t *t) {
 			return false;
 		}
 
-		if(frame.frame_len > WS_MAX_FRAME + 14) {
-			logger(DEBUG_CONNECTIONS, LOG_WARNING, "WebSocket frame too large");
+		/* RFC 6455 §5.1 掩码方向：客户端发出的一切帧（含控制帧）必须 mask；
+		   服务端发出的帧必须不 mask。违规即协议错误。 */
+		if(p->side == WS_SIDE_SERVER && !frame.masked) {
+			logger(DEBUG_CONNECTIONS, LOG_WARNING, "WebSocket server received unmasked client frame");
+			return false;
+		}
+
+		if(p->side == WS_SIDE_CLIENT && frame.masked) {
+			logger(DEBUG_CONNECTIONS, LOG_WARNING, "WebSocket client received masked server frame");
 			return false;
 		}
 
@@ -530,14 +585,8 @@ static bool ws_process_frames(transport_t *t) {
 			}
 		} else if(frame.opcode == WS_OP_PONG) {
 			/* 对端存活确认，无需处理。 */
-		} else {
-			/* 客户端帧必须 mask（RFC 6455 §5.1）：服务端校验。 */
-			if(p->side == WS_SIDE_SERVER && !frame.masked) {
-				logger(DEBUG_CONNECTIONS, LOG_WARNING, "WebSocket server received unmasked client frame");
-				return false;
-			}
-
-			ws_deliver_frame(t, &frame);
+		} else if(!ws_deliver_frame(t, &frame)) {
+			return false;
 		}
 
 		p->rx.offset += frame.frame_len;
