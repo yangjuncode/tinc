@@ -53,6 +53,12 @@ typedef struct node_t {
 	char *hostname;                         /* the hostname of its real ip */
 	node_id_t id;                           /* unique node ID (name hash) */
 	uint32_t options;                       /* options turned on for this node */
+	uint32_t cap_confirmed_mask;            /* independently confirmed extension capabilities */
+	int datachannel_mode;                   /* per-node DataChannel override, -1 means use global */
+	bool datachannel_via;                   /* true if this node is an allowed DataChannelVia relay */
+	timeout_t datachannel_retry;            /* data channel reconnect timer */
+	int datachannel_retry_role;             /* role to retry, -1 when absent */
+	int datachannel_retry_delay;            /* current reconnect backoff in seconds */
 
 	size_t sock;                            /* Socket to use for outgoing UDP packets */
 	sockaddr_t address;                     /* his real (internet) ip to send UDP packets to */

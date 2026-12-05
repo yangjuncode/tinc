@@ -21,6 +21,7 @@
 #include "conf.h"
 #include "control.h"
 #include "control_common.h"
+#include "datachannel.h"
 #include "logger.h"
 #include "names.h"
 #include "net.h"
@@ -71,6 +72,9 @@ bool control_h(connection_t *c, const char *request) {
 
 	case REQ_DUMP_CONNECTIONS:
 		return dump_connections(c);
+
+	case REQ_DUMP_DATACHANNELS:
+		return dump_datachannels(c);
 
 	case REQ_PURGE:
 		purge();

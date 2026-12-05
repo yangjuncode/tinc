@@ -40,6 +40,7 @@
 #include "cipher.h"
 #include "conf.h"
 #include "connection.h"
+#include "datachannel.h"
 #include "compression.h"
 #include "crypto.h"
 #include "digest.h"
@@ -613,6 +614,32 @@ void receive_tcppacket(connection_t *c, const char *buffer, size_t len) {
 	receive_packet(c->node, &outpkt);
 }
 
+void receive_sptps_datagram(node_t *from, node_t *to, const uint8_t *data, size_t len) {
+	if(!from || !to || !data) {
+		return;
+	}
+
+	if(to != myself) {
+		if(to->status.validkey) {
+			send_sptps_data(to, from, 0, data, len);
+		}
+
+		try_tx(to, true);
+		return;
+	}
+
+	if(!sptps_receive_data(&from->sptps, data, len)) {
+		if(from->last_req_key < now.tv_sec - 10) {
+			logger(DEBUG_PROTOCOL, LOG_ERR, "Failed to decode SPTPS datagram from %s (%s), restarting SPTPS", from->name, from->hostname);
+			send_req_key(from);
+		}
+
+		return;
+	}
+
+	send_mtu_info(myself, from, MTU);
+}
+
 bool receive_tcppacket_sptps(connection_t *c, const char *data, size_t len) {
 	if(len < sizeof(node_id_t) + sizeof(node_id_t)) {
 		logger(DEBUG_PROTOCOL, LOG_ERR, "Got too short TCP SPTPS packet from %s (%s)", c->name, c->hostname);
@@ -663,20 +690,7 @@ bool receive_tcppacket_sptps(connection_t *c, const char *data, size_t len) {
 	}
 
 	/* The packet is for us */
-
-	if(!sptps_receive_data(&from->sptps, data, len)) {
-		/* Uh-oh. It might be that the tunnel is stuck in some corrupted state,
-		   so let's restart SPTPS in case that helps. But don't do that too often
-		   to prevent storms. */
-		if(from->last_req_key < now.tv_sec - 10) {
-			logger(DEBUG_PROTOCOL, LOG_ERR, "Failed to decode raw TCP packet from %s (%s), restarting SPTPS", from->name, from->hostname);
-			send_req_key(from);
-		}
-
-		return true;
-	}
-
-	send_mtu_info(myself, from, MTU);
+	receive_sptps_datagram(from, to, (const uint8_t *)data, len);
 	return true;
 }
 
@@ -722,7 +736,7 @@ static void send_sptps_packet(node_t *n, vpn_packet_t *origpkt) {
 	   don't bother with SPTPS and just use a "plaintext" PACKET message.
 	   We don't really care about end-to-end security since we're not
 	   sending the message through any intermediate nodes. */
-	if(n->connection && origpkt->len > n->minmtu) {
+	if(n->connection && origpkt->len > n->minmtu && !datachannel_has_active_path(n)) {
 		send_tcppacket(n->connection, origpkt);
 	} else {
 		sptps_send_record(&n->sptps, type, DATA(origpkt) + offset, origpkt->len - offset);
@@ -968,6 +982,12 @@ bool send_sptps_data(node_t *to, node_t *from, int type, const void *data, size_
 	bool direct = from == myself && to == relay;
 	bool relay_supported = (relay->options >> 24) >= 4;
 	bool tcponly = (myself->options | relay->options) & OPTION_TCPONLY;
+
+	/* 活跃 TDC1 数据通道建立后立即承载业务数据；握手仍走 meta 控制路径。 */
+	if(type != SPTPS_HANDSHAKE && type != PKT_PROBE && datachannel_send_datagram(to, from, data, len)) {
+		logger(DEBUG_TRAFFIC, LOG_INFO, "Sending packet from %s (%s) to %s (%s) via TDC1", from->name, from->hostname, to->name, to->hostname);
+		return true;
+	}
 
 	/* Send it via TCP if it is a handshake packet, TCPOnly is in use, this is a relay packet that the other node cannot understand, or this packet is larger than the MTU. */
 

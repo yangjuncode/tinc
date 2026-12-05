@@ -150,6 +150,7 @@ src_tincd = [
   'compression.h',
   'conf_net.c',
   'connection.c',
+  'datachannel.c',
   'control.c',
   'dummy_device.c',
   'edge.c',

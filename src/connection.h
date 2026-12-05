@@ -33,6 +33,10 @@
 #define OPTION_TCPONLY          0x0002
 #define OPTION_PMTU_DISCOVERY   0x0004
 #define OPTION_CLAMP_MSS        0x0008
+#define OPTION_DATACHANNEL      0x00200000
+#define OPTION_TCPPUNCH         0x00400000
+#define OPTION_MULTIPATH        0x00800000
+#define OPTION_CAP_ALL          (OPTION_DATACHANNEL | OPTION_TCPPUNCH | OPTION_MULTIPATH)
 #define OPTION_VERSION(x) ((x) >> 24) /* Top 8 bits are for protocol minor version */
 
 typedef union connection_status_t {

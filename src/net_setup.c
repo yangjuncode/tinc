@@ -29,6 +29,7 @@
 #include "compression.h"
 #include "control.h"
 #include "crypto.h"
+#include "datachannel.h"
 #include "device.h"
 #include "digest.h"
 #include "ecdsa.h"
@@ -211,6 +212,7 @@ void load_all_nodes(void) {
 			n->status.has_address = true;
 		}
 
+		datachannel_update_node_config(n, &config);
 		splay_empty_tree(&config);
 	}
 
@@ -568,6 +570,7 @@ bool setup_myself_reloadable(void) {
 	}
 
 	read_invitation_key();
+	datachannel_reload_config();
 
 	return true;
 }
@@ -1235,6 +1238,7 @@ static bool setup_myself(void) {
 bool setup_network(void) {
 	init_connections();
 	init_subnets();
+	datachannel_init();
 
 	if(get_config_int(lookup_config(&config_tree, "PingInterval"), &pinginterval)) {
 		if(pinginterval < 1) {
@@ -1293,6 +1297,7 @@ void close_network_connections(void) {
 	}
 
 	list_empty_list(&outgoing_list);
+	datachannel_exit();
 
 	if(myself && myself->connection) {
 		subnet_update(myself, NULL, false);

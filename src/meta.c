@@ -25,6 +25,7 @@
 
 #include "cipher.h"
 #include "connection.h"
+#include "datachannel.h"
 #include "logger.h"
 #include "meta.h"
 #include "net.h"

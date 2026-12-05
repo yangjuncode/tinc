@@ -47,6 +47,9 @@ tests = {
   'protocol': {
     'code': 'test_protocol.c',
   },
+  'tdc1_parser': {
+    'code': 'test_tdc1_parser.c',
+  },
   'proxy': {
     'code': 'test_proxy.c',
   },

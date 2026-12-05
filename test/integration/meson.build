@@ -37,7 +37,8 @@ endif
 if os_name == 'linux'
   tests += [
     'bind_address.py',
-    'compression.py',
+    'compression_test.py',
+    'datachannel.py',
     'device_raw_socket.py',
     'device_tap.py',
     'ns_ping.py',

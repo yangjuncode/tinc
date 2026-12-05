@@ -198,6 +198,7 @@ extern bool receive_sptps_record(void *handle, uint8_t type, const void *data, u
 extern void send_packet(struct node_t *n, vpn_packet_t *packet);
 extern void receive_tcppacket(struct connection_t *c, const char *buffer, size_t length);
 extern bool receive_tcppacket_sptps(struct connection_t *c, const char *buffer, size_t length);
+extern void receive_sptps_datagram(struct node_t *from, struct node_t *to, const uint8_t *data, size_t len);
 extern void broadcast_packet(const struct node_t *n, vpn_packet_t *packet);
 extern char *get_name(void) ATTR_MALLOC;
 extern void device_enable(void);

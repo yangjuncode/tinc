@@ -22,6 +22,7 @@
 
 #include "conf.h"
 #include "connection.h"
+#include "datachannel.h"
 #include "control.h"
 #include "control_common.h"
 #include "cipher.h"
@@ -864,7 +865,8 @@ bool send_ack(connection_t *c) {
 		get_config_int(lookup_config(&config_tree, "Weight"), &c->estimated_weight);
 	}
 
-	return send_request(c, "%d %s %d %x", ACK, myport.udp, c->estimated_weight, (c->options & 0xffffff) | (experimental ? (PROT_MINOR << 24) : 0));
+	uint32_t cap_options = datachannel_node_enabled(NULL) ? OPTION_DATACHANNEL : 0;
+	return send_request(c, "%d %s %d %x", ACK, myport.udp, c->estimated_weight, (c->options & 0xffffff) | cap_options | (experimental ? (PROT_MINOR << 24) : 0));
 }
 
 static void send_everything(connection_t *c) {
@@ -962,6 +964,9 @@ bool ack_h(connection_t *c, const char *request) {
 		return false;
 	}
 
+	uint32_t capability_options = options & OPTION_CAP_ALL;
+	options &= ~OPTION_CAP_ALL;
+
 	/* Check if we already have a node_t for him */
 
 	n = lookup_node(c->name);
@@ -992,6 +997,7 @@ bool ack_h(connection_t *c, const char *request) {
 
 	n->connection = c;
 	c->node = n;
+	n->cap_confirmed_mask = capability_options;
 
 	if(!(c->options & options & OPTION_PMTU_DISCOVERY)) {
 		c->options &= ~OPTION_PMTU_DISCOVERY;
@@ -1061,6 +1067,7 @@ bool ack_h(connection_t *c, const char *request) {
 	/* Run MST and SSSP algorithms */
 
 	graph();
+	datachannel_peer_connected(n);
 
 	return true;
 }

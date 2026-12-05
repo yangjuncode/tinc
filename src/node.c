@@ -84,6 +84,8 @@ node_t *new_node(const char *name) {
 	n->mtu = MTU;
 	n->maxmtu = MTU;
 	n->udp_ping_rtt = -1;
+	n->datachannel_mode = -1;
+	n->datachannel_retry_role = -1;
 	n->name = xstrdup(name);
 
 	return n;
@@ -110,6 +112,7 @@ void free_node(node_t *n) {
 	sptps_stop(&n->sptps);
 
 	timeout_del(&n->udp_ping_timeout);
+	timeout_del(&n->datachannel_retry);
 
 	free(n->hostname);
 	free(n->name);

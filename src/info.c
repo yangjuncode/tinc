@@ -197,6 +197,44 @@ static int info_node(int fd, const char *item) {
 	printf("RX:           %"PRIu64" packets  %"PRIu64" bytes\n", in_packets, in_bytes);
 	printf("TX:           %"PRIu64" packets  %"PRIu64" bytes\n", out_packets, out_bytes);
 
+	// List active TDC1 data channels for this node.
+	sendline(fd, "%d %d", CONTROL, REQ_DUMP_DATACHANNELS);
+	bool first_datachannel = true;
+
+	while(recvline(fd, line, sizeof(line))) {
+		char dc_peer[4096], dc_role[64], dc_state[64];
+		unsigned int dc_stream;
+		size_t dc_queued;
+		uint64_t dc_rx_bytes, dc_tx_bytes, dc_rx_drops, dc_tx_drops;
+		long dc_established;
+		int n = sscanf(line, "%d %d %4095s %63s %63s %u %zu %"SCNu64" %"SCNu64" %"SCNu64" %"SCNu64" %ld",
+		               &code, &req, dc_peer, dc_role, dc_state, &dc_stream, &dc_queued,
+		               &dc_rx_bytes, &dc_tx_bytes, &dc_rx_drops, &dc_tx_drops, &dc_established);
+
+		if(n == 2) {
+			break;
+		}
+
+		if(n != 12) {
+			fprintf(stderr, "Unable to parse data channel dump from tincd.\n");
+			return 1;
+		}
+
+		if(strcmp(dc_peer, item) || strcmp(dc_state, "active")) {
+			continue;
+		}
+
+		if(first_datachannel) {
+			printf("DataChannel:  ");
+			first_datachannel = false;
+		} else {
+			printf("              ");
+		}
+
+		printf("%s stream %u active rx %"PRIu64" bytes tx %"PRIu64" bytes queue %zu tx_drops %"PRIu64" rx_drops %"PRIu64"\n",
+		       dc_role, dc_stream, dc_rx_bytes, dc_tx_bytes, dc_queued, dc_tx_drops, dc_rx_drops);
+	}
+
 	// List edges
 	printf("Edges:       ");
 	sendline(fd, "%d %d %s", CONTROL, REQ_DUMP_EDGES, item);

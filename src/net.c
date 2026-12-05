@@ -26,6 +26,7 @@
 #include "conf_net.h"
 #include "conf.h"
 #include "connection.h"
+#include "datachannel.h"
 #include "crypto.h"
 #include "graph.h"
 #include "logger.h"
@@ -153,6 +154,11 @@ void terminate_connection(connection_t *c, bool report) {
 	}
 
 	outgoing_t *outgoing = c->outgoing;
+
+	if(c->node) {
+		datachannel_peer_disconnected(c->node);
+	}
+
 	connection_del(c);
 
 	/* Check if this was our outgoing connection */
@@ -266,6 +272,7 @@ static void timeout_handler(void *data) {
 }
 
 static void periodic_handler(void *data) {
+	datachannel_periodic();
 	/* Check if there are too many contradicting ADD_EDGE and DEL_EDGE messages.
 	   This usually only happens when another node has the same Name as this node.
 	   If so, sleep for a short while to prevent a storm of contradicting messages.
@@ -302,6 +309,12 @@ static void periodic_handler(void *data) {
 }
 
 void handle_meta_connection_data(connection_t *c) {
+	datachannel_sniff_result_t sniff = datachannel_sniff(c);
+
+	if(sniff == DC_SNIFF_CONVERTED || sniff == DC_SNIFF_NOTREADY) {
+		return;
+	}
+
 	if(!receive_meta(c)) {
 		if(!c->status.control) {
 			c->status.tarpit = true;
@@ -439,7 +452,7 @@ int reload_configuration(void) {
 	/* Close connections to hosts that have a changed or deleted host config file */
 
 	for list_each(connection_t, c, &connection_list) {
-		if(c->status.control) {
+		if(c->status.control || (c->name && !strcmp(c->name, "<unknown>"))) {
 			continue;
 		}
 

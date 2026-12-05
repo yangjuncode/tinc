@@ -25,6 +25,7 @@
 #include "address_cache.h"
 #include "conf.h"
 #include "connection.h"
+#include "datachannel.h"
 #include "crypto.h"
 #include "list.h"
 #include "logger.h"
