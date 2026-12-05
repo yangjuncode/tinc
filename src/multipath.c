@@ -11,6 +11,8 @@
 
 #include "conf.h"
 #include "logger.h"
+#include <math.h>
+
 #include "multipath.h"
 #include "net.h"
 #include "node.h"
@@ -20,6 +22,9 @@
 #include "xalloc.h"
 
 bool multipath_enabled = true;
+int udp_loss_high = 5;
+int udp_loss_low = 1;
+int udp_min_rate = 16384;
 static int multipath_mode_global = MP_MODE_SINGLE;
 
 uint64_t mp_now_us(void) {
@@ -240,6 +245,119 @@ void mp_handle_pong(node_t *from, uint8_t path_id, uint16_t seq, uint64_t echo_t
 	}
 }
 
+
+/* ---- §6.3 UDP AIMD 速率控制 ---- */
+
+/* 每收到一次有效 PATH_REPORT 调用。严格按设计 §6.3 伪代码：
+   样本不足不调整；快窗口突发丢包立即降速；稳态低丢包且桶耗尽才加性增速；
+   degraded 进出仅在 loss_valid 时更新。dt_us 为距上次 AIMD 更新的间隔。 */
+static void mp_aimd_update(mp_path_state_t *p, uint64_t dt_us) {
+	double loss_high = udp_loss_high / 100.0;
+	double loss_low = udp_loss_low / 100.0;
+	double srtt_s = fmax(p->srtt_us / 1e6, 0.005);
+	double dt_s = fmax(dt_us / 1e6, 0.1);
+
+	bool fast_valid = p->loss_1s_valid;
+	bool steady_valid = p->loss_4s_valid;
+	bool fast_bad = fast_valid && p->loss_1s >= 0.20;
+	bool loss_valid = fast_bad || steady_valid;
+	double eff_loss = fast_bad ? p->loss_1s : (steady_valid ? p->loss_4s : 0.0);
+
+	if(loss_valid) {
+		if(eff_loss > loss_high) {
+			/* 高丢包：乘性降速。未激活时以 delivered_rate 建立初始限额。 */
+			uint64_t base = (uint64_t)(p->delivered_rate * 0.85);
+
+			if(base < (uint64_t)udp_min_rate) {
+				base = (uint64_t)udp_min_rate;
+			}
+
+			p->rate_limit = base;
+		} else if(p->rate_limit && p->win_tx_4s >= 40 && steady_valid && p->loss_4s < loss_low && p->bucket_exhausted_in_period) {
+			/* 低丢包且桶耗尽（存在超出限额的需求）：加性增速，单周期最多 +25%。 */
+			double additive = (2.0 * MTU / srtt_s) * (dt_s / srtt_s);
+			double floor5 = p->rate_limit * 0.05;
+			double step = fmin(fmax(floor5, additive), p->rate_limit * 0.25);
+			p->rate_limit += (uint64_t)step;
+		}
+	}
+
+	/* degraded 状态机 */
+	if(loss_valid && eff_loss > 0.30) {
+		if(++p->bad_periods >= 3) {
+			p->degraded = true;
+			p->good_periods = 0;
+		}
+	} else if(loss_valid && p->degraded && steady_valid) {
+		unsigned int required = 0;
+
+		if(p->loss_4s < loss_low) {
+			required = 3;
+		} else if(p->loss_4s < loss_high) {
+			required = 5;
+		}
+
+		if(required) {
+			if(++p->good_periods >= required) {
+				p->degraded = false;
+				p->bad_periods = 0;
+				uint64_t base = (uint64_t)(p->delivered_rate * 1.1);
+				p->rate_limit = base > (uint64_t)udp_min_rate ? base : (uint64_t)udp_min_rate;
+			}
+		} else {
+			p->good_periods = 0;
+		}
+	} else if(loss_valid && eff_loss <= 0.30) {
+		p->bad_periods = 0;
+	}
+
+	p->bucket_exhausted_in_period = false;
+}
+
+/* §6.3 令牌桶准入。rate_limit==0（未激活）或测量关闭时总是准入。 */
+bool mp_udp_admit(node_t *n, size_t len) {
+	if(!multipath_enabled || !n) {
+		return true;
+	}
+
+	mp_node_state_t *st = mp_state(n);
+
+	if(!st) {
+		return true;
+	}
+
+	mp_path_state_t *p = &st->udp;
+
+	if(!p->rate_limit) {
+		return true;
+	}
+
+	uint64_t now = mp_now_us();
+
+	if(p->bucket_last_us) {
+		double elapsed = (now - p->bucket_last_us) / 1e6;
+		p->bucket_tokens += p->rate_limit * elapsed;
+		/* 突发上限：250ms 限额 + 2 MTU，避免长时间空闲后巨量突发。 */
+		double cap = p->rate_limit / 4.0 + 2.0 * MTU;
+
+		if(p->bucket_tokens > cap) {
+			p->bucket_tokens = cap;
+		}
+	} else {
+		p->bucket_tokens = p->rate_limit / 4.0;
+	}
+
+	p->bucket_last_us = now;
+
+	if(p->bucket_tokens >= (double)len) {
+		p->bucket_tokens -= len;
+		return true;
+	}
+
+	p->bucket_exhausted_in_period = true;
+	return false;
+}
+
 /* ---- PATH_REPORT 生成与接收 ---- */
 
 static void mp_send_report(node_t *n, mp_node_state_t *st) {
@@ -350,6 +468,7 @@ void mp_handle_report(node_t *from, const void *vmsg) {
 			p->loss_1s = 0;
 		}
 
+		p->win_tx_4s = tx4;
 		p->loss_4s_valid = tx4 >= 20;
 		p->loss_4s = p->loss_4s_valid ? 1.0 - (double)rx4 / (double)tx4 : 0.0;
 
@@ -360,6 +479,12 @@ void mp_handle_report(node_t *from, const void *vmsg) {
 		/* 吞吐率 EWMA alpha=0.25，报告周期约 0.5s。 */
 		uint64_t rate = (uint64_t)(d_rx_bytes * 2);
 		p->delivered_rate = p->delivered_rate ? (p->delivered_rate * 3 + rate) / 4 : rate;
+
+		/* §6.3 AIMD 按报告周期驱动。 */
+		uint64_t now = mp_now_us();
+		uint64_t dt = p->last_aimd_us ? now - p->last_aimd_us : 500000;
+		p->last_aimd_us = now;
+		mp_aimd_update(p, dt);
 	}
 }
 
@@ -406,7 +531,8 @@ int mp_dump_path(node_t *n, char *buf, int buflen) {
 	                p->path_id, p->tx_probe, p->srtt_us / 1000.0,
 	                p->loss_1s_valid ? "" : "n/a:", p->loss_1s * 100,
 	                p->loss_4s_valid ? "" : "n/a:", p->loss_4s * 100,
-	                (unsigned long)p->delivered_rate, st->rx_udp.rx_epoch);
+	                (unsigned long)p->delivered_rate, st->rx_udp.rx_epoch,
+	                p->rate_limit ? "on" : "off", p->degraded ? 1 : 0);
 }
 
 void multipath_init(void) {
@@ -479,6 +605,20 @@ void multipath_update_node_config(node_t *node, splay_tree_t *config) {
 		}
 
 		free(value);
+	}
+
+	int iv = 0;
+
+	if(get_config_int(lookup_config(&config_tree, "UDPLossHigh"), &iv) && iv > 0 && iv <= 100) {
+		udp_loss_high = iv;
+	}
+
+	if(get_config_int(lookup_config(&config_tree, "UDPLossLow"), &iv) && iv >= 0 && iv < 100) {
+		udp_loss_low = iv;
+	}
+
+	if(get_config_int(lookup_config(&config_tree, "UDPMinRate"), &iv) && iv > 0) {
+		udp_min_rate = iv;
 	}
 }
 

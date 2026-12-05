@@ -55,6 +55,20 @@ typedef struct mp_path_state_t {
 	bool loss_1s_valid;
 	bool loss_4s_valid;
 	uint64_t delivered_rate;        /* EWMA alpha=0.25 B/s */
+	uint32_t win_tx_4s;             /* 稳态窗口 tx_probe 合计（增速样本门槛用） */
+
+	/* §6.3 UDP AIMD 速率控制。rate_limit 初始 0 表示未激活（不限制）；
+	   首次高丢包事件后以 delivered_rate 为基数建立有限限额。 */
+	uint64_t rate_limit;            /* B/s，0 = 未激活不限制 */
+	bool degraded;                  /* 持续高丢包降级态：权重 x0.05（§6.4） */
+	unsigned int bad_periods;
+	unsigned int good_periods;
+	uint64_t last_aimd_us;          /* 上次 AIMD 更新单调时钟 */
+
+	/* 令牌桶（按字节）：refill 速率 = rate_limit。 */
+	double bucket_tokens;
+	uint64_t bucket_last_us;
+	bool bucket_exhausted_in_period; /* 本报告周期内是否有准入失败（驱动增速门槛） */
 } mp_path_state_t;
 
 /* 接收方向到达通道计数（本节点被对端测量的一侧）。 */
@@ -111,6 +125,15 @@ void multipath_periodic(void);
 
 /* 观测：dump 单节点测量状态到缓冲。 */
 int mp_dump_path(struct node_t *n, char *buf, int buflen);
+
+/* §6.3 令牌桶准入：UDP 数据报发送前调用。限额未激活/测量关闭时总是准入。
+   准入失败置 bucket_exhausted_in_period。 */
+bool mp_udp_admit(struct node_t *n, size_t len);
+
+/* 配置（multipath_reload_config 读取）：丢包阈值百分数与最低速率 B/s。 */
+extern int udp_loss_high;           /* 默认 5（%） */
+extern int udp_loss_low;            /* 默认 1（%） */
+extern int udp_min_rate;            /* 默认 16384 B/s */
 
 /* 时钟（CLOCK_MONOTONIC 微秒）。 */
 uint64_t mp_now_us(void);

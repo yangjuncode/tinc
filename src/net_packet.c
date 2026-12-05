@@ -1114,6 +1114,13 @@ bool send_sptps_data(node_t *to, node_t *from, int type, const void *data, size_
 		mp_note_data_tx(to);
 	}
 
+	/* §6.3 UDP AIMD 令牌桶：数据报准入失败则尾丢弃。探测/握手/控制豁免，
+	   避免限速饿死测量与控制面。 */
+	if(type != PKT_PROBE && type != SPTPS_HANDSHAKE && type != PKT_CTRL && !mp_udp_admit(to, len)) {
+		logger(DEBUG_TRAFFIC, LOG_INFO, "UDP rate limit tail-drop packet from %s (%s) to %s (%s)", from->name, from->hostname, to->name, to->hostname);
+		return true;
+	}
+
 	size_t overhead = 0;
 
 	if(relay_supported) {
