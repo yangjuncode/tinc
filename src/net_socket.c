@@ -23,6 +23,7 @@
 #include "system.h"
 
 #include "address_cache.h"
+#include "endpoint.h"
 #include "conf.h"
 #include "connection.h"
 #include "datachannel.h"
@@ -56,6 +57,11 @@ io_t unix_socket;
 
 static void free_outgoing(outgoing_t *outgoing) {
 	timeout_del(&outgoing->ev);
+
+	if(outgoing->endpoints) {
+		list_free(outgoing->endpoints);
+	}
+
 	free(outgoing);
 }
 
@@ -490,6 +496,11 @@ void finish_connecting(connection_t *c) {
 	c->last_ping_time = now.tv_sec;
 	c->status.connecting = false;
 
+	if(c->outgoing && c->outgoing->ep_attempt) {
+		/* 设计 §5.2：任一候选成功后才更新最近成功标记。 */
+		endpoint_mark_success(c->outgoing->ep_attempt, &c->address);
+	}
+
 	send_id(c);
 }
 
@@ -631,15 +642,108 @@ static void handle_meta_io(void *data, int flags) {
 	}
 }
 
+/* 从 host 配置解析 ws:// / wss:// Address 语句为 endpoint 列表（构建一次）。 */
+static void build_outgoing_endpoints(outgoing_t *outgoing) {
+	outgoing->ep_built = true;
+
+	splay_tree_t *config_tree = create_configuration();
+
+	if(!read_host_config(config_tree, outgoing->node->name, false)) {
+		exit_configuration(config_tree);
+		return;
+	}
+
+	for(config_t *cfg = lookup_config(config_tree, "Address"); cfg; cfg = lookup_config_next(config_tree, cfg)) {
+		char *address = NULL;
+
+		if(!get_config_string(cfg, &address)) {
+			continue;
+		}
+
+		endpoint_t *ep = endpoint_parse(address);
+		free(address);
+
+		if(!ep || ep->scheme == EP_RAW) {
+			/* 裸地址仍走 address_cache 既有路径，保持向下兼容。 */
+			if(ep) {
+				endpoint_free(ep);
+			}
+
+			continue;
+		}
+
+		if(!outgoing->endpoints) {
+			outgoing->endpoints = list_alloc((list_action_t)endpoint_free);
+		}
+
+		list_insert_tail(outgoing->endpoints, ep);
+	}
+
+	exit_configuration(config_tree);
+
+	if(outgoing->endpoints) {
+		outgoing->ep_node = outgoing->endpoints->head;
+	}
+}
+
+/* 取下一个 ws/wss 候选地址；DNS 解析在首次使用时进行，保留全部 A/AAAA 候选。 */
+static const sockaddr_t *next_endpoint_candidate(outgoing_t *outgoing) {
+	if(!outgoing->ep_built) {
+		build_outgoing_endpoints(outgoing);
+	}
+
+	while(outgoing->ep_node) {
+		endpoint_t *ep = outgoing->ep_node->data;
+
+		if(!ep->ncandidates && !ep->order) {
+			if(!endpoint_resolve(ep)) {
+				logger(DEBUG_CONNECTIONS, LOG_WARNING, "Could not resolve WebSocket host `%s' for %s", ep->host, outgoing->node->name);
+				outgoing->ep_node = outgoing->ep_node->next;
+				continue;
+			}
+		}
+
+		const sockaddr_t *sa = endpoint_next_candidate(ep);
+
+		if(sa) {
+			outgoing->ep_attempt = ep;
+			return sa;
+		}
+
+		outgoing->ep_node = outgoing->ep_node->next;
+	}
+
+	return NULL;
+}
+
+/* 端点候选耗尽后重置，下一轮重试从头扫描（DNS 结果与网络状况可能已变化）。 */
+static void reset_endpoint_iteration(outgoing_t *outgoing) {
+	if(!outgoing->endpoints) {
+		return;
+	}
+
+	outgoing->ep_node = outgoing->endpoints->head;
+
+	for list_each(endpoint_t, ep, outgoing->endpoints) {
+		endpoint_reset_iteration(ep);
+	}
+}
+
 bool do_outgoing_connection(outgoing_t *outgoing) {
 	const sockaddr_t *sa;
 	struct addrinfo *proxyai = NULL;
 	int result;
 
 begin:
+	outgoing->ep_attempt = NULL;
 	sa = get_recent_address(outgoing->node->address_cache);
 
 	if(!sa) {
+		sa = next_endpoint_candidate(outgoing);
+	}
+
+	if(!sa) {
+		reset_endpoint_iteration(outgoing);
 		logger(DEBUG_CONNECTIONS, LOG_ERR, "Could not set up a meta connection to %s", outgoing->node->name);
 		retry_outgoing(outgoing);
 		return false;
@@ -721,6 +825,14 @@ begin:
 	c->last_ping_time = time(NULL);
 	c->status.connecting = true;
 	c->name = xstrdup(outgoing->node->name);
+
+	if(outgoing->ep_attempt) {
+		c->ep_scheme = outgoing->ep_attempt->scheme;
+		c->ep_host = xstrdup(outgoing->ep_attempt->host);
+		c->ep_path = xstrdup(outgoing->ep_attempt->path);
+	} else {
+		c->ep_scheme = EP_RAW;
+	}
 	c->outmaclength = myself->connection->outmaclength;
 	c->last_ping_time = now.tv_sec;
 

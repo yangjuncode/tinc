@@ -103,6 +103,10 @@ typedef struct connection_t {
 	struct timeval start;           /* time this connection was started, used for above estimation */
 	struct outgoing_t *outgoing;    /* used to keep track of outgoing connections */
 
+	int ep_scheme;                  /* EP_RAW/EP_WS/EP_WSS；P2c 传输分层依据 */
+	char *ep_host;                  /* WS Host 头/TLS SNI 用原始域名副本（owning） */
+	char *ep_path;                  /* WS 路径副本（owning） */
+
 	struct node_t *node;            /* node associated with the other end */
 	struct edge_t *edge;            /* edge associated with this connection */
 

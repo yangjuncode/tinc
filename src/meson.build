@@ -151,6 +151,7 @@ src_tincd = [
   'conf_net.c',
   'connection.c',
   'datachannel.c',
+  'endpoint.c',
   'pathctl.c',
   'sha1.c',
   'transport.c',

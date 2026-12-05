@@ -169,6 +169,8 @@ void free_connection(connection_t *c) {
 
 	free(c->name);
 	free(c->hostname);
+	free(c->ep_host);
+	free(c->ep_path);
 
 	if(c->config_tree) {
 		exit_configuration(c->config_tree);

@@ -149,6 +149,10 @@ typedef struct outgoing_t {
 	struct node_t *node;
 	int timeout;
 	timeout_t ev;
+	list_t *endpoints;              /* ws/wss 端点列表（endpoint_t，拥有权在此） */
+	list_node_t *ep_node;           /* 当前迭代到的端点 */
+	struct endpoint_t *ep_attempt;  /* 本次连接尝试使用的端点（用于成功后标记） */
+	bool ep_built;                  /* 端点列表是否已从 host 配置构建 */
 } outgoing_t;
 
 typedef struct ports_t {
