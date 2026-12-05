@@ -32,7 +32,6 @@
 #include "net.h"
 #include "protocol.h"
 #include "utils.h"
-#include "proxy.h"
 
 #ifndef MIN
 static ssize_t MIN(ssize_t x, ssize_t y) {

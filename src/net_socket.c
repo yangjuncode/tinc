@@ -184,13 +184,15 @@ static bool bind_outgoing_sa(connection_t *c, sockaddr_t *sa, uint16_t port) {
 	return true;
 }
 
-static bool bind_to_address(connection_t *c) {
+static bool bind_to_address(connection_t *c, int dial_family) {
 	int s = -1;
 	unsigned int bindto_matches = 0;
 
-	/* BindToAddress 仍保持原有语义：只有唯一匹配时才限定出站源地址。 */
+	/* BindToAddress 仍保持原有语义：只有唯一匹配时才限定出站源地址。
+	   匹配族必须按实际拨号 socket 的地址族——经代理拨号时它与最终目标
+	   （c->address）可能不同族，错配会导致绑定错误族地址静默失败。 */
 	for(int i = 0; i < listen_sockets; i++) {
-		if(!listen_socket[i].bindto || listen_socket[i].sa.sa.sa_family != c->address.sa.sa_family) {
+		if(!listen_socket[i].bindto || listen_socket[i].sa.sa.sa_family != dial_family) {
 			continue;
 		}
 
@@ -208,7 +210,7 @@ static bool bind_to_address(connection_t *c) {
 		}
 
 		for(int i = 0; i < listen_sockets; i++) {
-			if(listen_socket[i].sa.sa.sa_family == c->address.sa.sa_family) {
+			if(listen_socket[i].sa.sa.sa_family == dial_family) {
 				s = i;
 				break;
 			}
@@ -579,7 +581,10 @@ static void handle_meta_write(connection_t *c) {
 		ssize_t outlen = tr == TR_OK ? (ssize_t)nwritten : 0;
 
 		if(tr != TR_OK || outlen <= 0) {
-			if(tr == TR_WANT_WRITE || (tr == TR_OK && outlen <= 0)) {
+			/* TR_WANT_READ 同样是暂时性背压（TLS 需先读才能完成写，
+			   如 TLS1.3 KeyUpdate/重协商）——数据保留在 outbuf，
+			   传输层事件兴趣在末尾合并，可读后自然重试。 */
+			if(tr == TR_WANT_WRITE || tr == TR_WANT_READ || (tr == TR_OK && outlen <= 0)) {
 				logger(DEBUG_META, LOG_DEBUG, "Sending %d bytes to %s (%s) would block", c->outbuf.len - c->outbuf.offset, c->name, c->hostname);
 			} else {
 				if(tr == TR_EOF) {
@@ -720,10 +725,10 @@ static void handle_meta_io(void *data, int flags) {
 				sockaddr_t xa = str2sockaddr(ts, "0");
 
 				if(xa.sa.sa_family == AF_INET || xa.sa.sa_family == AF_INET6) {
+					/* 仅日志观测：XFF 是客户端可控文本（即使源可信），覆写 c->address
+					   会经 graph.c 进入 recent 地址缓存，后续拨号将转向伪造/不可达地址。
+					   承载地址必须保持为传输层真实对端（代理）。 */
 					logger(DEBUG_CONNECTIONS, LOG_NOTICE, "Using X-Forwarded-For address %s for proxied connection from %s", ts, c->hostname);
-					c->address = xa;
-					free(c->hostname);
-					c->hostname = sockaddr2hostname(&c->address);
 				}
 			}
 		}
@@ -763,12 +768,16 @@ static void build_outgoing_endpoints(outgoing_t *outgoing) {
 
 		if(!ep || ep->scheme == EP_RAW) {
 			/* 裸地址仍走 address_cache 既有路径，保持向下兼容。 */
+			outgoing->ep_has_bare = true;
+
 			if(ep) {
 				endpoint_free(ep);
 			}
 
 			continue;
 		}
+
+		outgoing->ep_has_url = true;
 
 		/* 叠加 WebSocketHost / WebSocketHeader / CA 设置：host 配置优先，
 		   全局 server 配置兜底（设计 §5.2，两者均为 VAR_SERVER|VAR_HOST）。 */
@@ -863,13 +872,31 @@ bool do_outgoing_connection(outgoing_t *outgoing) {
 	const sockaddr_t *sa;
 	struct addrinfo *proxyai = NULL;
 	int result;
+	int dial_family = AF_UNSPEC;   /* 实际拨号 socket 地址族：代理时可能与目标不同 */
 
 begin:
 	outgoing->ep_attempt = NULL;
-	sa = get_recent_address(outgoing->node->address_cache);
 
-	if(!sa) {
+	/* 显式 ws/wss 端点优先：URL 声明意味着管理员要求 WebSocket/TLS 语义，
+	   裸地址缓存（含图边推导的可见地址）不得静默绕过——否则 wss 会在
+	   重连后降级为无 TLS 的裸 meta（证书验证丢失）。仅当同时配置了裸
+	   Address 时，端点耗尽才允许缓存兜底。 */
+	if(!outgoing->ep_built) {
+		build_outgoing_endpoints(outgoing);
+	}
+
+	if(outgoing->ep_has_url) {
 		sa = next_endpoint_candidate(outgoing);
+
+		if(!sa && outgoing->ep_has_bare) {
+			sa = get_recent_address(outgoing->node->address_cache);
+		}
+	} else {
+		sa = get_recent_address(outgoing->node->address_cache);
+
+		if(!sa) {
+			sa = next_endpoint_candidate(outgoing);
+		}
 	}
 
 	if(!sa) {
@@ -887,7 +914,8 @@ begin:
 	logger(DEBUG_CONNECTIONS, LOG_INFO, "Trying to connect to %s (%s)", outgoing->node->name, c->hostname);
 
 	if(!proxytype) {
-		c->socket = socket(c->address.sa.sa_family, SOCK_STREAM, IPPROTO_TCP);
+		dial_family = c->address.sa.sa_family;
+		c->socket = socket(dial_family, SOCK_STREAM, IPPROTO_TCP);
 		configure_tcp(c);
 	} else if(proxytype == PROXY_EXEC) {
 		do_outgoing_pipe(c, proxyhost);
@@ -900,7 +928,8 @@ begin:
 		}
 
 		logger(DEBUG_CONNECTIONS, LOG_INFO, "Using proxy at %s port %s", proxyhost, proxyport);
-		c->socket = socket(proxyai->ai_family, SOCK_STREAM, IPPROTO_TCP);
+		dial_family = proxyai->ai_family;
+		c->socket = socket(dial_family, SOCK_STREAM, IPPROTO_TCP);
 		configure_tcp(c);
 	}
 
@@ -918,14 +947,14 @@ begin:
 #if defined(IPV6_V6ONLY)
 		int option = 1;
 
-		if(c->address.sa.sa_family == AF_INET6) {
+		if(dial_family == AF_INET6) {
 			setsockopt(c->socket, IPPROTO_IPV6, IPV6_V6ONLY, (void *)&option, sizeof(option));
 		}
 
 #endif
 
 		bind_to_interface(c->socket);
-		bind_to_address(c);
+		bind_to_address(c, dial_family);
 	}
 
 	/* Connect */

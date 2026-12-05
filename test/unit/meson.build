@@ -71,9 +71,6 @@ tests = {
   'websocket': {
     'code': 'test_websocket.c',
   },
-  'proxy': {
-    'code': 'test_proxy.c',
-  },
   'transport_proxy': {
     'code': 'test_transport_proxy.c',
   },

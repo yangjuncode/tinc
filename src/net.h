@@ -162,6 +162,8 @@ typedef struct outgoing_t {
 	list_node_t *ep_node;           /* 当前迭代到的端点 */
 	struct endpoint_t *ep_attempt;  /* 本次连接尝试使用的端点（用于成功后标记） */
 	bool ep_built;                  /* 端点列表是否已从 host 配置构建 */
+	bool ep_has_url;                /* host 配置含 ws/wss Address：端点优先于裸地址缓存 */
+	bool ep_has_bare;               /* host 配置同时含裸 Address：端点耗尽后才允许缓存兜底 */
 } outgoing_t;
 
 typedef struct ports_t {

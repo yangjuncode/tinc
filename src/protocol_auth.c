@@ -45,7 +45,6 @@
 #include "xalloc.h"
 #include "random.h"
 #include "compression.h"
-#include "proxy.h"
 #include "tcppunch.h"
 #include "address_cache.h"
 

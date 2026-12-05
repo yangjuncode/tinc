@@ -11,6 +11,9 @@
 代理监听 127.0.0.1，与 proxy.py 装置一致。
 """
 
+import os
+import subprocess
+import tempfile
 import time
 import typing as T
 from threading import Thread
@@ -30,6 +33,7 @@ from testlib.proxies import (
 util.require_root()
 util.require_command("ip", "netns", "list")
 util.require_path("/dev/net/tun")
+util.require_command("openssl", "-version")
 
 MASK = 24
 IP_A = "192.168.32.1"
@@ -223,6 +227,92 @@ def test_meta_bare_via_http(ctx: Test) -> None:
     log.info("bare meta via http proxy established (connects=%d)", server.connects)
 
 
+CERT_HOST = "127.0.0.1"
+
+
+def gen_cert() -> tuple:
+    """生成自签名测试证书（SAN IP:127.0.0.1），复用 wss_tls.py 装置。"""
+    cert_dir = tempfile.mkdtemp(prefix="wsproxy-cert-")
+    cert = os.path.join(cert_dir, "cert.pem")
+    key = os.path.join(cert_dir, "key.pem")
+    subprocess.run(
+        [
+            "openssl", "req", "-x509", "-newkey", "rsa:2048",
+            "-keyout", key, "-out", cert, "-days", "2", "-nodes",
+            "-subj", f"/CN={CERT_HOST}",
+            "-addext", f"subjectAltName=IP:{CERT_HOST}",
+        ],
+        check=True,
+        capture_output=True,
+    )
+    return cert, key
+
+
+def set_wss_address(node: Tinc, peer: Tinc, port: int, path: str) -> None:
+    host_file = node.sub("hosts", peer.name)
+    with open(host_file, encoding="utf-8") as f:
+        lines = [ln for ln in f.read().splitlines() if not ln.startswith("Address")]
+    lines.append(f"Address = wss://{CERT_HOST}:{port}{path}")
+    with open(host_file, "w", encoding="utf-8") as f:
+        f.write("\n".join(lines) + "\n")
+
+
+def test_tdc1_wss_via_socks5(ctx: Test) -> None:
+    """wss+SOCKS5 完整链 ws->tls->proxy->raw：meta+TDC1 均经代理且 TLS 验证通过。
+
+    直接回归 gpt62 审查 Major 1：TDC1 派生拨号 TLS 曾错用 raw 绕开 proxy，
+    导致代理协商不执行且 transport 对象泄漏。connects>=2 证明 meta 与 TDC1
+    两条独立 CONNECT 隧道都承载完整链。
+    """
+    cert, key = gen_cert()
+    foo = init_node(ctx, IP_A, f"""set WebSocketPath /tinc
+set TLSCertFile {cert}
+set TLSKeyFile {key}""")
+    bar = init_node(ctx, IP_B, f"set WebSocketCAFile {cert}")
+
+    foo.add_script(bar.script_up)
+    start_node(foo)
+    cmd.exchange(foo, bar)
+    set_wss_address(bar, foo, foo._port, "/tinc")
+    bar.add_script(foo.script_up)
+    bar.cmd("add", "ConnectTo", foo.name)
+
+    with ThreadingTCPServer(("127.0.0.1", 0), Socks5NoAuth) as server:
+        proxy_port = server.server_address[1]
+        bar.cmd("set", "Proxy", "socks5", f"127.0.0.1 {proxy_port}")
+        worker = Thread(target=server.serve_forever)
+        worker.start()
+
+        start_node(bar)
+        foo[bar.script_up].wait()
+        bar[foo.script_up].wait()
+
+        # 服务端见证完整链：TLS 在 ws 之前终结（wss 嗅探顺序）。
+        wait_for_log(foo, "TLS handshake attempt")
+        wait_for_log(foo, "WebSocket upgrade")
+        assert ext.ping(IP_B, foo.name), "wss+socks5: ping over proxied meta failed"
+
+        # TDC1 派生通道同样走 proxy->tls->ws 链。
+        wait_for_log(bar, "Established trunk-client data channel", timeout=8.0)
+        wait_for_log(foo, "Established trunk-server data channel", timeout=8.0)
+        wait_for_log(foo, "via TDC1", timeout=8.0)
+
+        deadline = time.monotonic() + 8.0
+        while time.monotonic() < deadline and server.connects < 2:
+            time.sleep(0.1)
+        if server.connects < 2:
+            raise AssertionError(
+                f"wss+socks5: expected >=2 proxied tunnels (meta+TDC1), got {server.connects}"
+            )
+
+        bar.cmd("stop")
+        foo.cmd("stop")
+        server.shutdown()
+        worker.join()
+
+    log.info("wss+socks5 full chain verified: meta+TDC1 via proxy with TLS validation (connects=%d)", server.connects)
+
+
 with Test("meta ws via HTTP CONNECT proxy") as context:
     test_meta_ws_via_http(context)
 
@@ -231,3 +321,6 @@ with Test("meta+TDC1 ws via SOCKS5 proxy") as context:
 
 with Test("bare meta via HTTP CONNECT proxy") as context:
     test_meta_bare_via_http(context)
+
+with Test("meta+TDC1 wss via SOCKS5 proxy") as context:
+    test_tdc1_wss_via_socks5(context)

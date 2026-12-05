@@ -777,7 +777,30 @@ bool ws_trust_proxy_add(const char *spec) {
 
 	if(slash) {
 		*slash = 0;
-		prefix = atoi(slash + 1);
+
+		/* 严格十进制校验：atoi 对 "foo"/""/越界输入静默归 0，
+		   会把错误配置放大为 /0 信任所有来源的 XFF——必须拒绝。 */
+		const char *p = slash + 1;
+
+		if(!*p) {
+			return false;
+		}
+
+		long v = 0;
+
+		for(; *p; p++) {
+			if(*p < '0' || *p > '9') {
+				return false;
+			}
+
+			v = v * 10 + (*p - '0');
+
+			if(v > 128) {
+				return false;
+			}
+		}
+
+		prefix = (int)v;
 	}
 
 	sockaddr_t sa = str2sockaddr(buf, "0");

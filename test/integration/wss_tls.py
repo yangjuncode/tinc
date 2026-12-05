@@ -209,8 +209,72 @@ set TLSKeyFile {key}""")
     log.info("TDC1 over wss established and carries traffic")
 
 
+def count_log(node: Tinc, text: str) -> int:
+    try:
+        with open(node.sub("log"), encoding="utf-8", errors="replace") as logfile:
+            return logfile.read().count(text)
+    except FileNotFoundError:
+        return 0
+
+
+def test_wss_reconnect_no_downgrade(ctx: Test) -> None:
+    """重连不得降级为裸 meta（gpt62 审查 Major 3 回归）。
+
+    首次 wss 连接建立后，对端裸 socket 地址会进入 recent 地址缓存
+    （graph.c 连接成功即记账并持久化）。修复前重连优先命中缓存，
+    wss 静默退化为无 TLS 的裸 meta——同端口嗅探会正常受理，功能看似
+    正常但证书验证丢失。修复后显式 ws/wss 端点优先于一切缓存。
+    """
+    cert, key = gen_cert(ctx)
+    foo = init_node(ctx, IP_A, f"""set WebSocketPath /tinc
+set TLSCertFile {cert}
+set TLSKeyFile {key}""")
+    bar = init_node(ctx, IP_B, f"set WebSocketCAFile {cert}")
+
+    foo.add_script(bar.script_up)
+    start_node(foo)
+    cmd.exchange(foo, bar)
+    set_wss_address(bar, foo, foo._port, "/tinc")
+    bar.add_script(foo.script_up)
+    bar.cmd("add", "ConnectTo", foo.name)
+    start_node(bar)
+    foo[bar.script_up].wait()
+    bar[foo.script_up].wait()
+
+    wait_for_log(foo, "WebSocket upgrade")
+    upgrades_before = count_log(foo, "WebSocket upgrade")
+    tls_before = count_log(foo, "TLS handshake")
+    assert upgrades_before >= 1
+
+    # 重启 bar：地址缓存（含首连写入的裸地址）面临真实重用决策。
+    bar.cmd("stop")
+    time.sleep(1.0)
+    start_node(bar)
+    foo[bar.script_up].wait()
+    bar[foo.script_up].wait()
+
+    assert ext.ping(IP_B, foo.name)
+
+    # 重连必须再次经 TLS+WS 升级；若降级为裸 meta，计数不会增长。
+    deadline = time.monotonic() + 8.0
+    while time.monotonic() < deadline:
+        if count_log(foo, "WebSocket upgrade") > upgrades_before:
+            break
+        time.sleep(0.1)
+    else:
+        raise AssertionError(
+            f"reconnect downgraded to raw meta: upgrades {upgrades_before} -> "
+            f"{count_log(foo, 'WebSocket upgrade')}, tls {tls_before} -> {count_log(foo, 'TLS handshake')}"
+        )
+
+    log.info("reconnect stayed on wss (no silent downgrade)")
+
+
 with Test("wss meta with CA verification") as context:
     test_wss_meta(context)
+
+with Test("wss reconnect no downgrade") as context:
+    test_wss_reconnect_no_downgrade(context)
 
 with Test("TDC1 over wss") as context:
     test_wss_tdc1(context)

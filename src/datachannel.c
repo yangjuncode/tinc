@@ -767,7 +767,8 @@ static bool dc_flush(datachannel_t *dc) {
 			tr_result_t tr = transport_write(dc->transport, dc->outbuf.data + dc->outbuf.offset, dc->outbuf.len - dc->outbuf.offset, &nwritten);
 
 			if(tr != TR_OK || !nwritten) {
-				if(tr == TR_WANT_WRITE || (tr == TR_OK && !nwritten)) {
+				/* TR_WANT_READ 与 WANT_WRITE 同为暂时性背压（见 meta 写路径注释）。 */
+				if(tr == TR_WANT_WRITE || tr == TR_WANT_READ || (tr == TR_OK && !nwritten)) {
 					break;
 				}
 
@@ -1628,7 +1629,7 @@ static void dc_start_peer(node_t *peer, datachannel_role_t role, unsigned int st
 				get_config_bool(lookup_config(&config_tree, "WebSocketInsecure"), &insecure);
 			}
 
-			lower = transport_tls_client_new(raw, peer->connection->ep_host, ca_file, insecure);
+			lower = transport_tls_client_new(lower, peer->connection->ep_host, ca_file, insecure);
 			free(ca_file);
 			exit_configuration(cfg_tree);
 

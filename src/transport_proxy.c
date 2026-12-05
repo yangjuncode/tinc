@@ -259,6 +259,12 @@ static int px_http_status(const char *block, size_t len) {
 		return -1;
 	}
 
+	/* 状态码后必须是 SP（或省略 reason-phrase 直接 CR）——
+	   否则 "200X" 这类非法状态行会被误接受。 */
+	if(len > 12 && block[12] != ' ' && block[12] != '\r' && block[12] != '\n') {
+		return -1;
+	}
+
 	/* 控制字符检查（\r\n\t 除外）。 */
 	for(size_t i = 0; i < len; i++) {
 		uint8_t ch = (uint8_t)block[i];
