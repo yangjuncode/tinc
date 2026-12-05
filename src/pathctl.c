@@ -83,6 +83,18 @@ static bool validate_required(const pathctl_message_t *message) {
 		       && message->has_stream_idx && valid_stream_idx(message->stream_idx)
 		       && message->candidate_count == 0 && !message->has_nat_type && !message->has_nak_reason;
 
+	case PATHCTL_PATH_PING:
+		return message->has_path_ping && !message->has_path_pong && !message->has_path_report;
+
+	case PATHCTL_PATH_PONG:
+		return message->has_path_pong && !message->has_path_ping && !message->has_path_report;
+
+	case PATHCTL_PATH_REPORT:
+		return message->has_path_report && message->report_count >= 1
+		       && message->report_count <= PATHCTL_MAX_REPORT_PATHS
+		       && !message->has_path_ping && !message->has_path_pong
+		       && (!message->has_path_reorder || message->reorder_report_seq == message->report_seq);
+
 	default:
 		return false;
 	}
@@ -193,6 +205,73 @@ bool pathctl_parse_message(const uint8_t *data, size_t len, pathctl_message_t *m
 			parsed.nak_reason = value[0];
 			break;
 
+		case PATHCTL_TLV_PATH_PING:
+			if(tlvlen != 12 || parsed.has_path_ping || value[1] != 0) {
+				return false;
+			}
+
+			parsed.has_path_ping = true;
+			parsed.ping_path_id = value[0];
+			parsed.ping_seq = read_be16(value + 2);
+			parsed.ping_tx_time_us = read_be64(value + 4);
+			break;
+
+		case PATHCTL_TLV_PATH_PONG:
+			if(tlvlen != 16 || parsed.has_path_pong || value[1] != 0) {
+				return false;
+			}
+
+			parsed.has_path_pong = true;
+			parsed.pong_path_id = value[0];
+			parsed.pong_seq = read_be16(value + 2);
+			parsed.pong_echo_time_us = read_be64(value + 4);
+			parsed.pong_hold_time_us = (uint32_t)((value[12] << 24) | (value[13] << 16) | (value[14] << 8) | value[15]);
+			break;
+
+		case PATHCTL_TLV_PATH_REPORT: {
+			if(tlvlen < 5 || (tlvlen - 5) % 19 != 0 || parsed.has_path_report) {
+				return false;
+			}
+
+			unsigned int count = value[4];
+
+			if(count < 1 || count > PATHCTL_MAX_REPORT_PATHS || tlvlen != 5 + 19 * count) {
+				return false;
+			}
+
+			parsed.has_path_report = true;
+			parsed.report_seq = (uint32_t)((value[0] << 24) | (value[1] << 16) | (value[2] << 8) | value[3]);
+			parsed.report_count = count;
+
+			for(unsigned int i = 0; i < count; i++) {
+				const uint8_t *e = value + 5 + 19 * i;
+				pathctl_path_report_entry_t *ent = &parsed.report_entries[i];
+				ent->path_id = e[0];
+				ent->rx_epoch = read_be16(e + 1);
+				ent->rx_probe = (uint32_t)((e[3] << 24) | (e[4] << 16) | (e[5] << 8) | e[6]);
+				ent->rx_unique = (uint32_t)((e[7] << 24) | (e[8] << 16) | (e[9] << 8) | e[10]);
+				ent->rx_bytes = (uint32_t)((e[11] << 24) | (e[12] << 16) | (e[13] << 8) | e[14]);
+				ent->rx_dup = (uint32_t)((e[15] << 24) | (e[16] << 16) | (e[17] << 8) | e[18]);
+			}
+
+			break;
+		}
+
+		case PATHCTL_TLV_PATH_REORDER:
+			if(tlvlen != 26 || parsed.has_path_reorder || value[5] != 0 || value[4] > PATHCTL_REORDER_REQUIRE_SINGLE) {
+				return false;
+			}
+
+			parsed.has_path_reorder = true;
+			parsed.reorder_report_seq = (uint32_t)((value[0] << 24) | (value[1] << 16) | (value[2] << 8) | value[3]);
+			parsed.reorder_verdict = value[4];
+			parsed.rx_window_packets = (uint32_t)((value[6] << 24) | (value[7] << 16) | (value[8] << 8) | value[9]);
+			parsed.sample_count = (uint32_t)((value[10] << 24) | (value[11] << 16) | (value[12] << 8) | value[13]);
+			parsed.max_seq_lag = (uint32_t)((value[14] << 24) | (value[15] << 16) | (value[16] << 8) | value[17]);
+			parsed.max_arrival_gap_us = (uint32_t)((value[18] << 24) | (value[19] << 16) | (value[20] << 8) | value[21]);
+			parsed.margin_packets = (uint32_t)((value[22] << 24) | (value[23] << 16) | (value[24] << 8) | value[25]);
+			break;
+
 		default:
 			/* 未知 TLV 只允许按长度跳过；上面的截断检查已经保证长度可信。 */
 			break;
@@ -301,6 +380,95 @@ int pathctl_format_message(const pathctl_message_t *message, uint8_t *out, size_
 
 	if(message->has_nak_reason && !append_tlv_u8(out, outlen, &offset, PATHCTL_TLV_NAK_REASON, message->nak_reason)) {
 		return -1;
+	}
+
+	if(message->has_path_ping) {
+		if(!append_tlv_header(out, outlen, &offset, PATHCTL_TLV_PATH_PING, 12)) {
+			return -1;
+		}
+
+		out[offset++] = message->ping_path_id;
+		out[offset++] = 0;
+		write_be16(out + offset, message->ping_seq);
+		offset += 2;
+		write_be64(out + offset, message->ping_tx_time_us);
+		offset += 8;
+	}
+
+	if(message->has_path_pong) {
+		if(!append_tlv_header(out, outlen, &offset, PATHCTL_TLV_PATH_PONG, 16)) {
+			return -1;
+		}
+
+		out[offset++] = message->pong_path_id;
+		out[offset++] = 0;
+		write_be16(out + offset, message->pong_seq);
+		offset += 2;
+		write_be64(out + offset, message->pong_echo_time_us);
+		offset += 8;
+		out[offset++] = (uint8_t)(message->pong_hold_time_us >> 24);
+		out[offset++] = (uint8_t)(message->pong_hold_time_us >> 16);
+		out[offset++] = (uint8_t)(message->pong_hold_time_us >> 8);
+		out[offset++] = (uint8_t)message->pong_hold_time_us;
+	}
+
+	if(message->has_path_report) {
+		if(!append_tlv_header(out, outlen, &offset, PATHCTL_TLV_PATH_REPORT, (uint16_t)(5 + 19 * message->report_count))) {
+			return -1;
+		}
+
+		out[offset++] = (uint8_t)(message->report_seq >> 24);
+		out[offset++] = (uint8_t)(message->report_seq >> 16);
+		out[offset++] = (uint8_t)(message->report_seq >> 8);
+		out[offset++] = (uint8_t)message->report_seq;
+		out[offset++] = (uint8_t)message->report_count;
+
+		for(unsigned int i = 0; i < message->report_count; i++) {
+			const pathctl_path_report_entry_t *e = &message->report_entries[i];
+			out[offset++] = e->path_id;
+			write_be16(out + offset, e->rx_epoch);
+			offset += 2;
+
+			for(int shift = 24; shift >= 0; shift -= 8) {
+				out[offset++] = (uint8_t)(e->rx_probe >> shift);
+			}
+
+			for(int shift = 24; shift >= 0; shift -= 8) {
+				out[offset++] = (uint8_t)(e->rx_unique >> shift);
+			}
+
+			for(int shift = 24; shift >= 0; shift -= 8) {
+				out[offset++] = (uint8_t)(e->rx_bytes >> shift);
+			}
+
+			for(int shift = 24; shift >= 0; shift -= 8) {
+				out[offset++] = (uint8_t)(e->rx_dup >> shift);
+			}
+		}
+	}
+
+	if(message->has_path_reorder) {
+		if(!append_tlv_header(out, outlen, &offset, PATHCTL_TLV_PATH_REORDER, 26)) {
+			return -1;
+		}
+
+		out[offset++] = (uint8_t)(message->reorder_report_seq >> 24);
+		out[offset++] = (uint8_t)(message->reorder_report_seq >> 16);
+		out[offset++] = (uint8_t)(message->reorder_report_seq >> 8);
+		out[offset++] = (uint8_t)message->reorder_report_seq;
+		out[offset++] = message->reorder_verdict;
+		out[offset++] = 0;
+
+		uint32_t vals[5] = {
+			message->rx_window_packets, message->sample_count, message->max_seq_lag,
+			message->max_arrival_gap_us, message->margin_packets
+		};
+
+		for(int v = 0; v < 5; v++) {
+			for(int shift = 24; shift >= 0; shift -= 8) {
+				out[offset++] = (uint8_t)(vals[v] >> shift);
+			}
+		}
 	}
 
 	if(offset > PATHCTL_MAX_PLAINTEXT) {

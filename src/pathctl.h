@@ -14,6 +14,9 @@ typedef enum pathctl_subtype_t {
 	PATHCTL_PUNCH_ACK = 2,
 	PATHCTL_PUNCH_NAK = 3,
 	PATHCTL_PUNCH_CANCEL = 4,
+	PATHCTL_PATH_PING = 10,
+	PATHCTL_PATH_PONG = 11,
+	PATHCTL_PATH_REPORT = 12,
 } pathctl_subtype_t;
 
 typedef enum pathctl_tlv_type_t {
@@ -22,7 +25,29 @@ typedef enum pathctl_tlv_type_t {
 	PATHCTL_TLV_NAT_TYPE = 3,
 	PATHCTL_TLV_CANDIDATE_ADDR = 4,
 	PATHCTL_TLV_NAK_REASON = 5,
+	PATHCTL_TLV_PATH_PING = 0x10,
+	PATHCTL_TLV_PATH_PONG = 0x11,
+	PATHCTL_TLV_PATH_REPORT = 0x12,
+	PATHCTL_TLV_PATH_REORDER = 0x13,
 } pathctl_tlv_type_t;
+
+#define PATHCTL_MAX_REPORT_PATHS 16
+
+/* 重排风险结论（设计 §6.4）：其他值必须拒绝。 */
+typedef enum pathctl_reorder_verdict_t {
+	PATHCTL_REORDER_UNKNOWN = 0,
+	PATHCTL_REORDER_OK = 1,
+	PATHCTL_REORDER_REQUIRE_SINGLE = 2,
+} pathctl_reorder_verdict_t;
+
+typedef struct pathctl_path_report_entry_t {
+	uint8_t path_id;
+	uint16_t rx_epoch;
+	uint32_t rx_probe;
+	uint32_t rx_unique;
+	uint32_t rx_bytes;
+	uint32_t rx_dup;
+} pathctl_path_report_entry_t;
 
 typedef enum pathctl_nat_type_t {
 	PATHCTL_NAT_UNKNOWN = 0,
@@ -66,6 +91,32 @@ typedef struct pathctl_message_t {
 	pathctl_candidate_t candidates[PATHCTL_MAX_CANDIDATES];
 	bool has_nak_reason;
 	uint8_t nak_reason;
+
+	/* P3 PATH_* TLV（单向探测与测量报告） */
+	bool has_path_ping;
+	uint8_t ping_path_id;
+	uint16_t ping_seq;
+	uint64_t ping_tx_time_us;
+
+	bool has_path_pong;
+	uint8_t pong_path_id;
+	uint16_t pong_seq;
+	uint64_t pong_echo_time_us;
+	uint32_t pong_hold_time_us;
+
+	bool has_path_report;
+	uint32_t report_seq;
+	unsigned int report_count;
+	pathctl_path_report_entry_t report_entries[PATHCTL_MAX_REPORT_PATHS];
+
+	bool has_path_reorder;
+	uint32_t reorder_report_seq;
+	uint8_t reorder_verdict;
+	uint32_t rx_window_packets;
+	uint32_t sample_count;
+	uint32_t max_seq_lag;
+	uint32_t max_arrival_gap_us;
+	uint32_t margin_packets;
 } pathctl_message_t;
 
 struct node_t;

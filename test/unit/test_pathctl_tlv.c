@@ -132,8 +132,135 @@ static void test_reject_invalid_values(void **state) {
 	assert_int_equal(-1, pathctl_format_message(&msg, wire, sizeof(wire)));
 }
 
+static void test_path_ping_roundtrip(void **state) {
+	(void)state;
+	pathctl_message_t in = {
+		.subtype = PATHCTL_PATH_PING,
+		.has_path_ping = true,
+		.ping_path_id = 3,
+		.ping_seq = 4242,
+		.ping_tx_time_us = UINT64_C(12345678901234),
+	};
+	uint8_t wire[128];
+	int len = pathctl_format_message(&in, wire, sizeof(wire));
+	assert_true(len > 0);
+
+	pathctl_message_t out;
+	assert_true(pathctl_parse_message(wire, (size_t)len, &out));
+	assert_true(out.has_path_ping);
+	assert_int_equal(3, out.ping_path_id);
+	assert_int_equal(4242, out.ping_seq);
+	assert_int_equal(in.ping_tx_time_us, out.ping_tx_time_us);
+}
+
+static void test_path_pong_roundtrip(void **state) {
+	(void)state;
+	pathctl_message_t in = {
+		.subtype = PATHCTL_PATH_PONG,
+		.has_path_pong = true,
+		.pong_path_id = 0,
+		.pong_seq = 65535,
+		.pong_echo_time_us = UINT64_C(98765432109876),
+		.pong_hold_time_us = 123456,
+	};
+	uint8_t wire[128];
+	int len = pathctl_format_message(&in, wire, sizeof(wire));
+	assert_true(len > 0);
+
+	pathctl_message_t out;
+	assert_true(pathctl_parse_message(wire, (size_t)len, &out));
+	assert_true(out.has_path_pong);
+	assert_int_equal(0, out.pong_path_id);
+	assert_int_equal(65535, out.pong_seq);
+	assert_int_equal(in.pong_echo_time_us, out.pong_echo_time_us);
+	assert_int_equal(123456, out.pong_hold_time_us);
+}
+
+static void test_path_report_roundtrip(void **state) {
+	(void)state;
+	pathctl_message_t in = {
+		.subtype = PATHCTL_PATH_REPORT,
+		.has_path_report = true,
+		.report_seq = 777,
+		.has_path_reorder = true,
+		.reorder_report_seq = 777,
+		.reorder_verdict = PATHCTL_REORDER_OK,
+		.rx_window_packets = 1024,
+		.sample_count = 555,
+		.max_seq_lag = 12,
+		.max_arrival_gap_us = 34000,
+		.margin_packets = 128,
+	};
+	in.report_entries[0] = (pathctl_path_report_entry_t) {
+		.path_id = 0, .rx_epoch = 9, .rx_probe = 1000, .rx_unique = 900, .rx_bytes = 123456, .rx_dup = 3,
+	};
+	in.report_entries[1] = (pathctl_path_report_entry_t) {
+		.path_id = 2, .rx_epoch = 1, .rx_probe = 50, .rx_unique = 40, .rx_bytes = 999, .rx_dup = 0,
+	};
+	in.report_count = 2;
+
+	uint8_t wire[512];
+	int len = pathctl_format_message(&in, wire, sizeof(wire));
+	assert_true(len > 0);
+	/* 4 头 + 3+5+19*2 report + 3+26 reorder */
+	assert_int_equal(4 + 3 + 5 + 19 * 2 + 3 + 26, len);
+
+	pathctl_message_t out;
+	assert_true(pathctl_parse_message(wire, (size_t)len, &out));
+	assert_true(out.has_path_report);
+	assert_int_equal(777, out.report_seq);
+	assert_int_equal(2, out.report_count);
+	assert_int_equal(9, out.report_entries[0].rx_epoch);
+	assert_int_equal(1000, out.report_entries[0].rx_probe);
+	assert_int_equal(123456, out.report_entries[0].rx_bytes);
+	assert_int_equal(3, out.report_entries[0].rx_dup);
+	assert_int_equal(2, out.report_entries[1].path_id);
+	assert_true(out.has_path_reorder);
+	assert_int_equal(777, out.reorder_report_seq);
+	assert_int_equal(PATHCTL_REORDER_OK, out.reorder_verdict);
+	assert_int_equal(1024, out.rx_window_packets);
+	assert_int_equal(555, out.sample_count);
+	assert_int_equal(12, out.max_seq_lag);
+	assert_int_equal(34000, out.max_arrival_gap_us);
+	assert_int_equal(128, out.margin_packets);
+}
+
+/* REORDER report_seq 与 REPORT 不一致必须整条拒绝。 */
+static void test_reorder_seq_mismatch_rejected(void **state) {
+	(void)state;
+	pathctl_message_t in = {
+		.subtype = PATHCTL_PATH_REPORT,
+		.has_path_report = true,
+		.report_seq = 100,
+		.report_count = 1,
+		.has_path_reorder = true,
+		.reorder_report_seq = 99,
+		.reorder_verdict = PATHCTL_REORDER_UNKNOWN,
+	};
+	in.report_entries[0] = (pathctl_path_report_entry_t) {
+		.path_id = 0, .rx_epoch = 1, .rx_probe = 1, .rx_unique = 1, .rx_bytes = 1, .rx_dup = 0,
+	};
+
+	uint8_t wire[512];
+	int len = pathctl_format_message(&in, wire, sizeof(wire));
+	/* format 端 validate_required 应直接拒绝 mismatch */
+	assert_int_equal(-1, len);
+}
+
+/* count == 0 拒绝。 */
+static void test_report_zero_count_rejected(void **state) {
+	(void)state;
+	uint8_t wire[64] = {PATHCTL_PATH_REPORT, 0, 0, 0, PATHCTL_TLV_PATH_REPORT, 0, 5, 0, 0, 0, 1, 0};
+	assert_false(pathctl_parse_message(wire, 12, NULL));
+}
+
 int main(void) {
-	const struct CMUnitTest tests[] = {
+	const struct CMUnitTest tests[] = {		cmocka_unit_test(test_path_ping_roundtrip),
+		cmocka_unit_test(test_path_pong_roundtrip),
+		cmocka_unit_test(test_path_report_roundtrip),
+		cmocka_unit_test(test_reorder_seq_mismatch_rejected),
+		cmocka_unit_test(test_report_zero_count_rejected),
+
 		cmocka_unit_test(test_punch_req_roundtrip),
 		cmocka_unit_test(test_punch_nak_roundtrip),
 		cmocka_unit_test(test_reject_bad_header_and_missing_required),
