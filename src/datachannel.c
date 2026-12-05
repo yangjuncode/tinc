@@ -24,6 +24,11 @@
 
 #include <inttypes.h>
 
+#if defined(__linux__)
+#include <sys/ioctl.h>
+#include <linux/sockios.h>
+#endif
+
 #include "datachannel.h"
 #include "endpoint.h"
 #include "netutl.h"
@@ -297,6 +302,8 @@ typedef struct datachannel_t {
 	uint64_t rx_bytes;
 	uint64_t tx_bytes;
 	time_t established;
+	double tx_rate;                 /* §6.3 发送速率 EWMA B/s（1s 采样），队列控制输入 */
+	uint64_t rate_last_bytes;       /* 上一采样 tx_bytes 基线 */
 } datachannel_t;
 
 static list_t *datachannel_list;
@@ -306,6 +313,8 @@ static bool datachannel_shutdown;
 static int datachannel_mode_global = 2; /* 0=no, 1=yes, 2=auto */
 static int datachannel_streams_global = 1; /* P4 DataChannelStreams 全局值，1-8 */
 static size_t datachannel_queue_bytes = 256 * 1024;
+static int datachannel_target_delay_ms = 50;   /* §6.3 TargetQueueDelay 软阈值 ms */
+static uint64_t datachannel_probe_floor = 128 * 1024; /* TCPProbeFloor B/s：速率未知时的下限 */
 static size_t datachannel_relay_queue_bytes = 256 * 1024;
 static bool datachannel_relay_enabled = true;
 static bool datachannel_allow_transit = false;
@@ -376,6 +385,52 @@ static bool parse_size(const char *value, size_t *result) {
 
 size_t datachannel_queue_limit(void) {
 	return datachannel_queue_bytes;
+}
+
+/* §6.3 内核未发送字节观测（Linux SIOCOUTQNSD 仅 notsent 口径）。
+   不可用时返回 false：按设计要求降级为仅应用层限额并视为 estimate incomplete。 */
+static bool dc_kernel_notsent(datachannel_t *dc, size_t *notsent) {
+#if defined(__linux__) && defined(SIOCOUTQNSD)
+	int v = 0;
+
+	if(ioctl(dc->io.fd, SIOCOUTQNSD, &v) == 0 && v >= 0) {
+		*notsent = (size_t)v;
+		return true;
+	}
+#endif
+	(void)dc;
+	(void)notsent;
+	return false;
+}
+
+/* §6.3 TCP 队列控制准入：delay 软上限（目标排队时延）与硬预算同时满足才接受。
+   delay_queue_limit = min(QueueLimit, clamp(max(rate, ProbeFloor) * TargetDelay,
+   4*TDC1_MAX_PAYLOAD, 1MB))。 */
+static bool dc_delay_admit(datachannel_t *dc, size_t queued, size_t frame_bytes) {
+	double rate = dc->tx_rate > (double)datachannel_probe_floor ? dc->tx_rate : (double)datachannel_probe_floor;
+	size_t delay_limit = (size_t)(rate * datachannel_target_delay_ms / 1000.0);
+	size_t floor4 = 4 * TDC1_MAX_PAYLOAD;
+
+	if(delay_limit < floor4) {
+		delay_limit = floor4;
+	}
+
+	if(delay_limit > 1024 * 1024) {
+		delay_limit = 1024 * 1024;
+	}
+
+	if(delay_limit > datachannel_queue_bytes) {
+		delay_limit = datachannel_queue_bytes;
+	}
+
+	size_t notsent = 0;
+	bool have_notsent = dc_kernel_notsent(dc, &notsent);
+
+	if(have_notsent && queued + notsent + frame_bytes > delay_limit) {
+		return false;
+	}
+
+	return queued + frame_bytes <= datachannel_queue_bytes;
 }
 
 static const char *dc_mode_name(datachannel_role_t role);
@@ -647,6 +702,11 @@ static void dc_timeout(void *data) {
 			uint64_t tx_time_us = (uint64_t)now.tv_sec * 1000000 + (uint64_t)now.tv_usec;
 			dc_send_keepalive(dc, ++dc->keepalive_seq, tx_time_us, 0);
 		}
+
+		/* §6.3 发送速率 EWMA（alpha=0.25，周期 1s）：TCP 队列控制的 delivered_rate 输入。 */
+		uint64_t inst = dc->tx_bytes - dc->rate_last_bytes;
+		dc->rate_last_bytes = dc->tx_bytes;
+		dc->tx_rate = dc->tx_rate > 0 ? dc->tx_rate * 0.75 + (double)inst * 0.25 : (double)inst;
 
 		struct timeval tv = {1, 0};
 		timeout_set(&dc->timeout, &tv);
@@ -1812,7 +1872,8 @@ bool datachannel_send_datagram(node_t *to, node_t *from, const void *data, size_
 
 	size_t queued = dc->outbuf.len - dc->outbuf.offset;
 
-	if(!tdc1_queue_data_frame(queued, payload_len, datachannel_queue_bytes)) {
+	if(!tdc1_queue_data_frame(queued, payload_len, datachannel_queue_bytes)
+	                || !dc_delay_admit(dc, queued, payload_len + 3)) {
 		dc->tx_drops++;
 		return true;
 	}
@@ -1904,6 +1965,18 @@ void datachannel_reload_config(void) {
 
 		free(value);
 		value = NULL;
+	}
+
+	int tqd = 0;
+
+	if(get_config_int(lookup_config(&config_tree, "TargetQueueDelay"), &tqd) && tqd > 0 && tqd <= 1000) {
+		datachannel_target_delay_ms = tqd;
+	}
+
+	int tpf = 0;
+
+	if(get_config_int(lookup_config(&config_tree, "TCPProbeFloor"), &tpf) && tpf > 0) {
+		datachannel_probe_floor = (uint64_t)tpf;
 	}
 
 	if(get_config_string(lookup_config(&config_tree, "RelayQueueLimit"), &value)) {
