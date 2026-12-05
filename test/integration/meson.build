@@ -42,6 +42,7 @@ if os_name == 'linux'
     'tcp_punch.py',
     'prefer_tcp.py',
     'websocket.py',
+    'wss_tls.py',
     'device_raw_socket.py',
     'device_tap.py',
     'ns_ping.py',

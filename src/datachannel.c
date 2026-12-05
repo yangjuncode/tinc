@@ -18,6 +18,7 @@
 */
 
 #include "system.h"
+#include "tls.h"
 #include "transport.h"
 #include "websocket.h"
 
@@ -1252,15 +1253,16 @@ static void dc_handle_io_inner(datachannel_t *dc, int flags) {
 			return;
 		}
 
-		if(dc->transport && !transport_handshake_done(dc->transport)) {
-			tr_result_t tr = transport_handshake_step(dc->transport);
+		if(dc->transport && !transport_chain_handshake_done(dc->transport)) {
+			transport_t *layer = transport_chain_incomplete_layer(dc->transport);
+			tr_result_t tr = transport_handshake_step(layer);
 
 			if(tr == TR_ERR || tr == TR_EOF) {
-				dc_close(dc, "WebSocket upgrade failed");
+				dc_close(dc, "transport handshake failed");
 				return;
 			}
 
-			if(!transport_handshake_done(dc->transport)) {
+			if(!transport_chain_handshake_done(dc->transport)) {
 				dc_update_io(dc);
 				return;
 			}
@@ -1420,11 +1422,49 @@ static void dc_start_peer(node_t *peer, datachannel_role_t role) {
 
 	/* meta 连接本身经 ws 时，数据通道同样走 ws（防火墙后 only-80/443 场景）。
 	   复用 meta 连接的 host/path；ws 升级完成后才发送 TDC1 前导行。 */
-	if(peer->connection->ep_scheme == EP_WS && peer->connection->ep_host) {
+	if((peer->connection->ep_scheme == EP_WS || peer->connection->ep_scheme == EP_WSS) && peer->connection->ep_host) {
+		bool wss = peer->connection->ep_scheme == EP_WSS;
 		char *port = NULL;
 		sockaddr2str(&target, NULL, &port);
 		transport_t *raw = transport_raw_new(fd);
-		dc->transport = transport_ws_client_new(raw, peer->connection->ep_host, port ? port : "80",
+		transport_t *lower = raw;
+
+		if(wss) {
+			/* 读取对端 host 配置中的 CA/调试开关（与 meta 出站一致）。 */
+			char *ca_file = NULL;
+			bool insecure = false;
+			splay_tree_t *cfg_tree = create_configuration();
+
+			if(read_host_config(cfg_tree, peer->name, false)) {
+				get_config_string(lookup_config(cfg_tree, "WebSocketCAFile"), &ca_file);
+				get_config_bool(lookup_config(cfg_tree, "WebSocketInsecure"), &insecure);
+			}
+
+			/* host 配置缺省时回退全局 server 配置。 */
+			if(!ca_file) {
+				get_config_string(lookup_config(&config_tree, "WebSocketCAFile"), &ca_file);
+			}
+
+			if(!insecure) {
+				get_config_bool(lookup_config(&config_tree, "WebSocketInsecure"), &insecure);
+			}
+
+			lower = transport_tls_client_new(raw, peer->connection->ep_host, ca_file, insecure);
+			free(ca_file);
+			exit_configuration(cfg_tree);
+
+			if(!lower) {
+				logger(DEBUG_CONNECTIONS, LOG_ERR, "Could not create TLS transport for data channel to %s", peer->name);
+				transport_free_chain(raw);
+				dc->socket = -1;
+				free(port);
+				dc_close(dc, "TLS setup failed");
+				return;
+			}
+		}
+
+		dc->transport = transport_ws_client_new(lower, peer->connection->ep_host,
+		                                        port ? port : (wss ? "443" : "80"),
 		                                        peer->connection->ep_path ? peer->connection->ep_path : "/", NULL, NULL);
 		free(port);
 

@@ -116,3 +116,24 @@ void transport_free_chain(transport_t *t) {
 		t = lower;
 	}
 }
+
+/* 自底向上找第一个未完成握手的层；全部完成返回 NULL。 */
+transport_t *transport_chain_incomplete_layer(transport_t *t) {
+	if(!t) {
+		return NULL;
+	}
+
+	if(t->lower) {
+		transport_t *x = transport_chain_incomplete_layer(t->lower);
+
+		if(x) {
+			return x;
+		}
+	}
+
+	return transport_handshake_done(t) ? NULL : t;
+}
+
+bool transport_chain_handshake_done(transport_t *t) {
+	return transport_chain_incomplete_layer(t) == NULL;
+}

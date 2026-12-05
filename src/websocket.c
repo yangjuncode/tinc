@@ -718,6 +718,15 @@ transport_t *transport_ws_client_new(transport_t *lower, const char *host, const
 	return t;
 }
 
+/* 将外层嗅探已消费的字节回填到握手读缓冲（仅创建后、首次握手推进前调用）。 */
+void transport_ws_prefeed(transport_t *t, const void *data, size_t len) {
+	ws_priv_t *p = t->priv;
+
+	if(p && data && len) {
+		buffer_add(&p->hread, data, len);
+	}
+}
+
 transport_t *transport_ws_server_new(transport_t *lower, const char *expected_path) {
 	return ws_new(lower, WS_SIDE_SERVER, expected_path);
 }

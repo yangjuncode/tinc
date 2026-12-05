@@ -93,6 +93,14 @@ tests = {
   },
 }
 
+if cdata.has('HAVE_TLS_OPENSSL')
+  tests += {
+    'tls': {
+      'code': 'test_tls.c',
+    },
+  }
+endif
+
 env = ['CMOCKA_MESSAGE_OUTPUT=TAP']
 
 foreach test, data : tests

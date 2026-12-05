@@ -154,6 +154,7 @@ src_tincd = [
   'endpoint.c',
   'pathctl.c',
   'sha1.c',
+  'tls.c',
   'transport.c',
   'websocket.c',
   'wsframe.c',
@@ -195,6 +196,30 @@ cc_flags_tincd = cc_flags
 deps_common = []
 deps_tinc = []
 deps_tincd = [cc.find_library('m', required: false)]
+
+# TLS backend for wss:// transport (P2)
+opt_tls = get_option('tls')
+dep_tls = []
+tls_backend = 'none'
+
+if opt_tls != 'none'
+  dep_tls_ossl = dependency('openssl', required: false, static: static)
+
+  if dep_tls_ossl.found() and (opt_tls == 'auto' or opt_tls == 'openssl')
+    dep_tls = dep_tls_ossl
+    tls_backend = 'openssl'
+  elif opt_tls == 'openssl'
+    error('tls=openssl requested but OpenSSL not found')
+  elif opt_tls == 'mbedtls'
+    error('tls=mbedtls is not yet implemented; use openssl or none')
+  endif
+endif
+
+if tls_backend != 'none'
+  cdata.set('HAVE_TLS_OPENSSL', 1)
+endif
+
+deps_tincd += dep_tls
 
 if os_name != 'windows'
   src_lib_common += 'random.c'

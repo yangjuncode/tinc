@@ -39,6 +39,12 @@ option('crypto',
        value: 'openssl',
        description: 'which cryptographic library to use')
 
+option('tls',
+       type: 'combo',
+       choices: ['auto', 'openssl', 'mbedtls', 'none'],
+       value: 'auto',
+       description: 'TLS backend for wss:// transport (P2)')
+
 option('miniupnpc',
        type: 'feature',
        value: 'disabled',

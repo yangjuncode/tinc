@@ -75,4 +75,8 @@ static inline tr_result_t transport_flush(transport_t *t) {
 	return t->ops->flush ? t->ops->flush(t) : TR_OK;
 }
 
+/* 链式握手：自底向上逐层推进（tls 完成后 ws 才开始）。 */
+transport_t *transport_chain_incomplete_layer(transport_t *t);
+bool transport_chain_handshake_done(transport_t *t);
+
 #endif

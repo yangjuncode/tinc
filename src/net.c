@@ -27,6 +27,7 @@
 #include "conf.h"
 #include "connection.h"
 #include "datachannel.h"
+#include "tls.h"
 #include "transport.h"
 #include "websocket.h"
 #include "crypto.h"
@@ -310,6 +311,77 @@ static void periodic_handler(void *data) {
 	});
 }
 
+/* TLS 内层递归嗅探（state 3）：TLS 握手完成后的解密字节流上递归判定
+   GET（ws over TLS 再升级）/ TDC1 / meta。外层消费进 inbuf 的 GET 字节
+   回填进 ws 握手缓冲，保证字节流不丢。 */
+static datachannel_sniff_result_t connection_sniff_tls_inner(connection_t *c) {
+	char tmp[256];
+	size_t nread = 0;
+	tr_result_t tr = transport_read(connection_transport(c), tmp, sizeof(tmp), &nread);
+
+	if(nread) {
+		buffer_add(&c->inbuf, tmp, nread);
+	}
+
+	size_t avail = c->inbuf.len - c->inbuf.offset;
+
+	if(!avail) {
+		if(tr == TR_EOF || tr == TR_ERR) {
+			c->sniff_state = 2;
+			return DC_SNIFF_META;
+		}
+
+		return DC_SNIFF_NOTREADY;
+	}
+
+	const char *head = c->inbuf.data + c->inbuf.offset;
+	bool newline = memchr(head, '\n', avail) != NULL;
+
+	if(avail < 6 && !newline) {
+		if(tr == TR_EOF || tr == TR_ERR) {
+			c->sniff_state = 2;
+			return DC_SNIFF_META;
+		}
+
+		return DC_SNIFF_NOTREADY;
+	}
+
+	if(avail >= 4 && !memcmp(head, "GET ", 4) && websocket_server_enabled) {
+		/* ws over TLS：ws 层套在 tls 层之上（ws -> tls -> raw）。 */
+		transport_t *tls = connection_transport(c);
+		c->transport = transport_ws_server_new(tls, websocket_path ? websocket_path : "/");
+
+		if(!c->transport) {
+			c->sniff_state = 2;
+			return DC_SNIFF_META;
+		}
+
+		/* 已解密消费的 GET 字节回填进 ws 握手读缓冲。 */
+		transport_ws_prefeed(c->transport, head, avail);
+		c->inbuf.offset = c->inbuf.len = 0;
+
+		if(websocket_ping_interval > 0) {
+			transport_ws_set_ping_interval(c->transport, websocket_ping_interval);
+		}
+
+		c->transport_ready = false;
+		c->sniff_state = 1;
+		c->ws_upgraded = true;
+		/* GET 字节已被 TLS 内层嗅探消费（TLS 不可 MSG_PEEK），socket 上可能已无
+		   可读事件；强制 IO_WRITE 使事件循环立即重入并驱动 ws 握手。 */
+		io_set(&c->io, IO_READ | IO_WRITE);
+		logger(DEBUG_CONNECTIONS, LOG_DEBUG, "WebSocket upgrade over TLS from %s", c->hostname);
+		return DC_SNIFF_CONVERTED;
+	}
+
+	if(avail >= 5 && !memcmp(head, "TDC1 ", 5)) {
+		return datachannel_convert_ws(c);
+	}
+
+	c->sniff_state = 2;
+	return DC_SNIFF_META;
+}
+
 /* ws 升级后的内部递归嗅探：ws 层解帧后为透明字节流，
    读入 inbuf 凑齐 6 字节或见到换行后判定 TDC1 / meta。 */
 static datachannel_sniff_result_t connection_sniff_ws_inner(connection_t *c) {
@@ -368,6 +440,10 @@ static datachannel_sniff_result_t connection_sniff(connection_t *c) {
 		return connection_sniff_ws_inner(c);
 	}
 
+	if(c->sniff_state == 3) {
+		return connection_sniff_tls_inner(c);
+	}
+
 	if(c->inbuf.len) {
 		return DC_SNIFF_META;
 	}
@@ -387,6 +463,20 @@ static datachannel_sniff_result_t connection_sniff(connection_t *c) {
 
 	if(len < 6 && !newline) {
 		return DC_SNIFF_NOTREADY;
+	}
+
+	/* TLS 客户端首飞 0x16 0x03（handshake, TLS 1.x record）：服务端已配置证书时接入。 */
+	if(len >= 2 && peekbuf[0] == 0x16 && peekbuf[1] == 0x03 && tls_server_ready()) {
+		transport_t *raw = connection_transport(c);
+		transport_t *tls = transport_tls_server_new(raw);
+
+		if(tls) {
+			c->transport = tls;
+			c->transport_ready = false;
+			c->sniff_state = 3;
+			logger(DEBUG_CONNECTIONS, LOG_DEBUG, "TLS handshake attempt from %s", c->hostname);
+			return DC_SNIFF_CONVERTED;
+		}
 	}
 
 	/* WebSocket 升级：GET 开头且服务端启用 WebSocket。 */

@@ -147,6 +147,8 @@ extern bool prefer_tcp_global;
 extern bool websocket_server_enabled;
 extern char *websocket_path;
 extern int websocket_ping_interval;
+extern char *tls_cert_file;
+extern char *tls_key_file;
 
 typedef struct outgoing_t {
 	struct node_t *node;

@@ -21,6 +21,7 @@ transport_t *transport_ws_client_new(transport_t *lower, const char *host, const
                                      const char *path, const char *host_header, list_t *extra_headers);
 
 /* 服务端层。expected_path 为 WebSocketPath；不匹配时回 404 伪装并失败。 */
+void transport_ws_prefeed(transport_t *t, const void *data, size_t len);
 transport_t *transport_ws_server_new(transport_t *lower, const char *expected_path);
 
 /* 握手失败后服务端已生成 404 响应时返回 true（用于日志区分伪装关闭）。 */

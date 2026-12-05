@@ -34,6 +34,7 @@
 #include "logger.h"
 #include "names.h"
 #include "net.h"
+#include "tls.h"
 #include "transport.h"
 #include "netutl.h"
 #include "protocol.h"
@@ -650,9 +651,10 @@ static void handle_meta_io(void *data, int flags) {
 	   ws 需先完成 HTTP Upgrade 才允许 meta 协议字节流出。 */
 	if(!c->transport_ready) {
 		transport_t *t = connection_transport(c);
+		transport_t *layer = t ? transport_chain_incomplete_layer(t) : NULL;
 
-		if(t && !transport_handshake_done(t)) {
-			tr_result_t tr = transport_handshake_step(t);
+		if(layer) {
+			tr_result_t tr = transport_handshake_step(layer);
 
 			if(tr == TR_ERR || tr == TR_EOF) {
 				logger(DEBUG_CONNECTIONS, LOG_NOTICE, "Transport handshake with %s (%s) failed", c->name, c->hostname);
@@ -660,9 +662,9 @@ static void handle_meta_io(void *data, int flags) {
 				return;
 			}
 
-			io_set(&c->io, transport_want_events(t));
+			io_set(&c->io, transport_want_events(layer));
 
-			if(!transport_handshake_done(t)) {
+			if(transport_chain_incomplete_layer(t)) {
 				return;
 			}
 		}
@@ -685,14 +687,14 @@ static void handle_meta_io(void *data, int flags) {
 static void build_outgoing_endpoints(outgoing_t *outgoing) {
 	outgoing->ep_built = true;
 
-	splay_tree_t *config_tree = create_configuration();
+	splay_tree_t *host_cfg = create_configuration();
 
-	if(!read_host_config(config_tree, outgoing->node->name, false)) {
-		exit_configuration(config_tree);
+	if(!read_host_config(host_cfg, outgoing->node->name, false)) {
+		exit_configuration(host_cfg);
 		return;
 	}
 
-	for(config_t *cfg = lookup_config(config_tree, "Address"); cfg; cfg = lookup_config_next(config_tree, cfg)) {
+	for(config_t *cfg = lookup_config(host_cfg, "Address"); cfg; cfg = lookup_config_next(host_cfg, cfg)) {
 		char *address = NULL;
 
 		if(!get_config_string(cfg, &address)) {
@@ -711,15 +713,25 @@ static void build_outgoing_endpoints(outgoing_t *outgoing) {
 			continue;
 		}
 
-		/* 叠加 host 配置中的 WebSocketHost / WebSocketHeader / CA 设置。 */
-		if(get_config_string(lookup_config(config_tree, "WebSocketHost"), &ep->host_override)) {
-			/* 已赋值 */
+		/* 叠加 WebSocketHost / WebSocketHeader / CA 设置：host 配置优先，
+		   全局 server 配置兜底（设计 §5.2，两者均为 VAR_SERVER|VAR_HOST）。 */
+		config_t *hcfg;
+
+		if(!get_config_string(lookup_config(host_cfg, "WebSocketHost"), &ep->host_override)) {
+			get_config_string(lookup_config(&config_tree, "WebSocketHost"), &ep->host_override);
 		}
 
-		get_config_string(lookup_config(config_tree, "WebSocketCAFile"), &ep->ca_file);
-		get_config_bool(lookup_config(config_tree, "WebSocketInsecure"), &ep->insecure);
+		if(!get_config_string(lookup_config(host_cfg, "WebSocketCAFile"), &ep->ca_file)) {
+			get_config_string(lookup_config(&config_tree, "WebSocketCAFile"), &ep->ca_file);
+		}
 
-		for(config_t *hcfg = lookup_config(config_tree, "WebSocketHeader"); hcfg; hcfg = lookup_config_next(config_tree, hcfg)) {
+		if(!get_config_bool(lookup_config(host_cfg, "WebSocketInsecure"), &ep->insecure)) {
+			get_config_bool(lookup_config(&config_tree, "WebSocketInsecure"), &ep->insecure);
+		}
+
+		splay_tree_t *hdr_tree = lookup_config(host_cfg, "WebSocketHeader") ? host_cfg : &config_tree;
+
+		for(hcfg = lookup_config(hdr_tree, "WebSocketHeader"); hcfg; hcfg = lookup_config_next(hdr_tree, hcfg)) {
 			char *hdr = NULL;
 
 			if(!get_config_string(hcfg, &hdr)) {
@@ -740,7 +752,7 @@ static void build_outgoing_endpoints(outgoing_t *outgoing) {
 		list_insert_tail(outgoing->endpoints, ep);
 	}
 
-	exit_configuration(config_tree);
+	exit_configuration(host_cfg);
 
 	if(outgoing->endpoints) {
 		outgoing->ep_node = outgoing->endpoints->head;
@@ -892,14 +904,35 @@ begin:
 		c->ep_host = xstrdup(outgoing->ep_attempt->host);
 		c->ep_path = xstrdup(outgoing->ep_attempt->path);
 
-		if(c->ep_scheme == EP_WS) {
+		if(c->ep_scheme == EP_WS || c->ep_scheme == EP_WSS) {
 			if(proxytype) {
 				logger(DEBUG_ALWAYS, LOG_WARNING, "WebSocket over proxy is not yet supported; connecting raw to %s", c->ep_host);
 			} else {
+				bool wss = c->ep_scheme == EP_WSS;
 				char *port = NULL;
 				sockaddr2str(&c->address, NULL, &port);
 				transport_t *raw = transport_raw_new(c->socket);
-				c->transport = transport_ws_client_new(raw, c->ep_host, port ? port : "80",
+				transport_t *lower = raw;
+
+				if(wss) {
+					/* 链顺序 ws -> tls -> raw；SNI/主机名验证用原始 endpoint host。 */
+					lower = transport_tls_client_new(lower, c->ep_host,
+					                                 outgoing->ep_attempt->ca_file,
+					                                 outgoing->ep_attempt->insecure);
+
+					if(!lower) {
+						logger(DEBUG_ALWAYS, LOG_ERR, "Could not create TLS client transport for %s", c->ep_host);
+						/* raw 拥有 fd；释放链即关闭，避免 free_connection 二次关闭。 */
+						transport_free_chain(raw);
+						c->socket = -1;
+						free(port);
+						free_connection(c);
+						return false;
+					}
+				}
+
+				c->transport = transport_ws_client_new(lower, c->ep_host,
+				                                     port ? port : (wss ? "443" : "80"),
 				                                     c->ep_path, outgoing->ep_attempt->host_override,
 				                                     outgoing->ep_attempt->headers);
 				free(port);

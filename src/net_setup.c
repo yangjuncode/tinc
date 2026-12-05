@@ -44,6 +44,7 @@
 #include "route.h"
 #include "script.h"
 #include "subnet.h"
+#include "tls.h"
 #include "utils.h"
 #include "xalloc.h"
 #include "keys.h"
@@ -423,6 +424,13 @@ bool setup_myself_reloadable(void) {
 	}
 
 	get_config_int(lookup_config(&config_tree, "WebSocketPingInterval"), &websocket_ping_interval);
+
+	get_config_string(lookup_config(&config_tree, "TLSCertFile"), &tls_cert_file);
+	get_config_string(lookup_config(&config_tree, "TLSKeyFile"), &tls_key_file);
+
+	if(tls_cert_file && tls_key_file) {
+		tls_server_configure(tls_cert_file, tls_key_file);
+	}
 	get_config_int(lookup_config(&config_tree, "UDPDiscoveryInterval"), &udp_discovery_interval);
 	get_config_int(lookup_config(&config_tree, "UDPDiscoveryTimeout"), &udp_discovery_timeout);
 

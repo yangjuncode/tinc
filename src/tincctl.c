@@ -1728,6 +1728,8 @@ const var_t variables[] = {
 	{"WebSocketHeader", VAR_SERVER | VAR_HOST | VAR_SAFE | VAR_MULTIPLE},
 	{"WebSocketCAFile", VAR_SERVER | VAR_HOST | VAR_SAFE},
 	{"WebSocketInsecure", VAR_SERVER | VAR_HOST | VAR_SAFE},
+	{"TLSCertFile", VAR_SERVER | VAR_SAFE},
+	{"TLSKeyFile", VAR_SERVER | VAR_SAFE},
 	{"PunchTimeout", VAR_SERVER | VAR_SAFE},
 	{"PunchRetryInterval", VAR_SERVER | VAR_SAFE},
 	{"PunchConnectTimeout", VAR_SERVER | VAR_SAFE},

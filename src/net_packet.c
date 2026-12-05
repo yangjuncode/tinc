@@ -137,6 +137,8 @@ bool prefer_tcp_global = false;
 bool websocket_server_enabled = true;
 char *websocket_path;
 int websocket_ping_interval = 25;
+char *tls_cert_file;
+char *tls_key_file;
 
 bool prefer_tcp(const node_t *n) {
 	if(n && n->prefer_tcp >= 0) {
