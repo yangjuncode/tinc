@@ -74,6 +74,9 @@ tests = {
   'proxy': {
     'code': 'test_proxy.c',
   },
+  'transport_proxy': {
+    'code': 'test_transport_proxy.c',
+  },
   'utils': {
     'code': 'test_utils.c',
   },
