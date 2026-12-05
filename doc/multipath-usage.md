@@ -63,6 +63,19 @@ WebSocketCAFile = /etc/tinc/vpn/ca.pem   # 或系统 CA
 
 同一监听端口自动嗅探 meta/WebSocket/TLS/TDC1，无需单独开端口。`WebSocketInsecure=yes` 仅限调试，会输出显著警告。
 
+### 2.5 反向代理部署（nginx/Caddy 终结 TLS）
+
+nginx/Caddy 终结 TLS 并 `proxy_pass` 到 tinc 监听端口时：
+
+```ini
+# tinc.conf：信任反代源地址后才采信 X-Forwarded-For 做日志观测
+WebSocketTrustProxy = 127.0.0.0/8
+```
+
+- 未配置 `WebSocketTrustProxy`（默认）时 `X-Forwarded-For` 一律忽略——这是 fail-closed 行为，防止伪造。
+- 采信后日志中的对端地址显示为 XFF 最左条目（真实客户端），便于诊断。
+- 注意：该选项**仅影响日志观测**。经反代的连接不会参与 TCP 打洞地址观测（`TCP_ADDR_INFO` 对 ws 连接本就保守禁用），不存在候·选地址污染风险。
+
 ## 3. 观测与查询命令
 
 ### 3.1 如何确认 TCP 打洞成功？
