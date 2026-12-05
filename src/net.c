@@ -27,6 +27,8 @@
 #include "conf.h"
 #include "connection.h"
 #include "datachannel.h"
+#include "transport.h"
+#include "websocket.h"
 #include "crypto.h"
 #include "graph.h"
 #include "logger.h"
@@ -308,8 +310,116 @@ static void periodic_handler(void *data) {
 	});
 }
 
+/* ws 升级后的内部递归嗅探：ws 层解帧后为透明字节流，
+   读入 inbuf 凑齐 6 字节或见到换行后判定 TDC1 / meta。 */
+static datachannel_sniff_result_t connection_sniff_ws_inner(connection_t *c) {
+	char tmp[256];
+	size_t nread = 0;
+	tr_result_t tr = transport_read(connection_transport(c), tmp, sizeof(tmp), &nread);
+
+	if(nread) {
+		buffer_add(&c->inbuf, tmp, nread);
+	}
+
+	size_t avail = c->inbuf.len - c->inbuf.offset;
+
+	if(!avail) {
+		if(tr == TR_EOF || tr == TR_ERR) {
+			c->sniff_state = 2;
+			return DC_SNIFF_META;
+		}
+
+		return DC_SNIFF_NOTREADY;
+	}
+
+	const char *head = c->inbuf.data + c->inbuf.offset;
+	bool newline = memchr(head, '\n', avail) != NULL;
+
+	if(avail < 6 && !newline) {
+		if(tr == TR_EOF || tr == TR_ERR) {
+			c->sniff_state = 2;
+			return DC_SNIFF_META;
+		}
+
+		return DC_SNIFF_NOTREADY;
+	}
+
+	if(avail >= 5 && !memcmp(head, "TDC1 ", 5)) {
+		return datachannel_convert_ws(c);
+	}
+
+	c->sniff_state = 2;
+	return DC_SNIFF_META;
+}
+
+/* 同端口递归嗅探（设计 §5.3）：凑齐 >= 6 字节或见到换行再判定。
+   `0 ` → meta；`TDC1 ` → 数据通道；`GET ` → WS 升级后递归分发；
+   TLS 前缀 0x16 0x03 → P2d 实现。判定为终局：一旦字节足够即固定结果。 */
+static datachannel_sniff_result_t connection_sniff(connection_t *c) {
+	if(!c || c->outgoing || c->status.control || c->node || c->edge) {
+		return DC_SNIFF_META;
+	}
+
+	if(c->sniff_state == 2) {
+		return DC_SNIFF_META;
+	}
+
+	if(c->sniff_state == 1) {
+		return connection_sniff_ws_inner(c);
+	}
+
+	if(c->inbuf.len) {
+		return DC_SNIFF_META;
+	}
+
+	uint8_t peekbuf[6];
+	ssize_t len = recv(c->socket, peekbuf, sizeof(peekbuf), MSG_PEEK);
+
+	if(len < 0) {
+		return sockwouldblock(sockerrno) ? DC_SNIFF_NOTREADY : DC_SNIFF_META;
+	}
+
+	if(!len) {
+		return DC_SNIFF_META;
+	}
+
+	bool newline = memchr(peekbuf, '\n', (size_t)len) != NULL;
+
+	if(len < 6 && !newline) {
+		return DC_SNIFF_NOTREADY;
+	}
+
+	/* WebSocket 升级：GET 开头且服务端启用 WebSocket。 */
+	if(len >= 4 && !memcmp(peekbuf, "GET ", 4) && websocket_server_enabled) {
+		transport_t *raw = connection_transport(c);
+		c->transport = transport_ws_server_new(raw, websocket_path ? websocket_path : "/");
+
+		if(websocket_ping_interval > 0) {
+			transport_ws_set_ping_interval(c->transport, websocket_ping_interval);
+		}
+
+		c->transport_ready = false;
+		c->sniff_state = 1;
+		logger(DEBUG_CONNECTIONS, LOG_DEBUG, "WebSocket upgrade attempt from %s", c->hostname);
+		return DC_SNIFF_CONVERTED;
+	}
+
+	if(len >= 5 && !memcmp(peekbuf, "TDC1 ", 5)) {
+		return datachannel_sniff(c);
+	}
+
+	/* 非 TDC1/GET：确定为 meta（终局判定，避免认证期二进制误触发）。 */
+	c->sniff_state = 2;
+	return DC_SNIFF_META;
+}
+
 void handle_meta_connection_data(connection_t *c) {
-	datachannel_sniff_result_t sniff = datachannel_sniff(c);
+	if(!c->transport_ready) {
+		/* 传输握手未完成（ws 升级中）；由 handle_meta_io 驱动。 */
+		return;
+	}
+
+	datachannel_sniff_result_t sniff = connection_sniff(c);
 
 	if(sniff == DC_SNIFF_CONVERTED || sniff == DC_SNIFF_NOTREADY) {
 		return;

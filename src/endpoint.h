@@ -25,7 +25,8 @@ typedef struct endpoint_t {
 	char *path;             /* WS 路径；EP_RAW 时为 NULL */
 	char *ca_file;
 	bool insecure;
-	list_t *headers;        /* 自定义 HTTP 头（char *） */
+	char *host_override;    /* WebSocketHost：Host 头覆盖（TLS SNI 仍用 host） */
+	list_t *headers;        /* 自定义 HTTP 头（char *；须以 free 为 delete action 分配） */
 
 	sockaddr_t *candidates; /* DNS 解析出的全部候选地址 */
 	size_t ncandidates;

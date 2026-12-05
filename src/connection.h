@@ -103,6 +103,8 @@ typedef struct connection_t {
 	struct timeval start;           /* time this connection was started, used for above estimation */
 	struct outgoing_t *outgoing;    /* used to keep track of outgoing connections */
 
+	bool transport_ready;           /* 传输链握手完成（ws/tls），meta 协议可开始 */
+	int sniff_state;                /* 入站嗅探状态：0=外层未判定 1=ws 升级后待递归 2=已判定 meta */
 	int ep_scheme;                  /* EP_RAW/EP_WS/EP_WSS；P2c 传输分层依据 */
 	char *ep_host;                  /* WS Host 头/TLS SNI 用原始域名副本（owning） */
 	char *ep_path;                  /* WS 路径副本（owning） */

@@ -144,6 +144,9 @@ typedef struct send_ctx_t {
 extern bool send_sptps_record_ctx(struct node_t *to, uint8_t type, const void *data, uint16_t len, const send_ctx_t *ctx);
 extern bool prefer_tcp(const struct node_t *n);
 extern bool prefer_tcp_global;
+extern bool websocket_server_enabled;
+extern char *websocket_path;
+extern int websocket_ping_interval;
 
 typedef struct outgoing_t {
 	struct node_t *node;

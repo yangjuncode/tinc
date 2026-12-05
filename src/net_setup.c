@@ -407,6 +407,22 @@ bool setup_myself_reloadable(void) {
 	get_config_int(lookup_config(&config_tree, "UDPDiscoveryKeepaliveInterval"), &udp_discovery_keepalive_interval);
 
 	get_config_bool(lookup_config(&config_tree, "PreferTCP"), &prefer_tcp_global);
+
+	if(!get_config_bool(lookup_config(&config_tree, "WebSocket"), &websocket_server_enabled)) {
+		websocket_server_enabled = true;
+	}
+	char *ws_path_cfg = NULL;
+
+	if(get_config_string(lookup_config(&config_tree, "WebSocketPath"), &ws_path_cfg)) {
+		free(websocket_path);
+		websocket_path = ws_path_cfg;
+	}
+
+	if(!websocket_path) {
+		websocket_path = xstrdup("/");
+	}
+
+	get_config_int(lookup_config(&config_tree, "WebSocketPingInterval"), &websocket_ping_interval);
 	get_config_int(lookup_config(&config_tree, "UDPDiscoveryInterval"), &udp_discovery_interval);
 	get_config_int(lookup_config(&config_tree, "UDPDiscoveryTimeout"), &udp_discovery_timeout);
 

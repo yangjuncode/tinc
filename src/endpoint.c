@@ -131,10 +131,12 @@ void endpoint_free(endpoint_t *ep) {
 	free(ep->port);
 	free(ep->path);
 	free(ep->ca_file);
+	free(ep->host_override);
 	free(ep->candidates);
 	free(ep->order);
 
 	if(ep->headers) {
+		/* 约定：headers 必须以 free 为 delete action 分配。 */
 		list_free(ep->headers);
 	}
 

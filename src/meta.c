@@ -188,12 +188,10 @@ bool receive_meta(connection_t *c) {
 	tr_result_t tr = transport_read(connection_transport(c), inbuf, sizeof(inbuf) - c->inbuf.len, &nread);
 	inlen = (ssize_t)nread;
 
-	if(tr != TR_OK) {
+	if(tr != TR_OK && tr != TR_WANT_READ) {
 		if(tr == TR_EOF) {
 			logger(DEBUG_CONNECTIONS, LOG_NOTICE, "Connection closed by %s (%s)",
 			       c->name, c->hostname);
-		} else if(tr == TR_WANT_READ) {
-			return true;
 		} else {
 			logger(DEBUG_ALWAYS, LOG_ERR, "Metadata socket read error for %s (%s)",
 			       c->name, c->hostname);
@@ -201,6 +199,9 @@ bool receive_meta(connection_t *c) {
 
 		return false;
 	}
+
+	/* TR_WANT_READ 时 nread 为 0，inlen=0 落入下方处理循环：
+	   仍处理 inbuf 中可能已由嗅探预填的内容。 */
 
 	do {
 		/* Are we receiving a SPTPS packet? */

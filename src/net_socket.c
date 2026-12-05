@@ -24,6 +24,7 @@
 
 #include "address_cache.h"
 #include "endpoint.h"
+#include "websocket.h"
 #include "conf.h"
 #include "connection.h"
 #include "datachannel.h"
@@ -563,33 +564,44 @@ static void do_outgoing_pipe(connection_t *c, const char *command) {
 }
 
 static void handle_meta_write(connection_t *c) {
-	if(c->outbuf.len <= c->outbuf.offset) {
-		return;
+	transport_t *t = connection_transport(c);
+
+	/* 先冲刷传输层内部待写队列（ws 帧可能滞留）。 */
+	if(t) {
+		transport_flush(t);
 	}
 
-	size_t nwritten = 0;
-	tr_result_t tr = transport_write(connection_transport(c), c->outbuf.data + c->outbuf.offset, c->outbuf.len - c->outbuf.offset, &nwritten);
-	ssize_t outlen = tr == TR_OK ? (ssize_t)nwritten : 0;
+	if(c->outbuf.len > c->outbuf.offset) {
+		size_t nwritten = 0;
+		tr_result_t tr = transport_write(t, c->outbuf.data + c->outbuf.offset, c->outbuf.len - c->outbuf.offset, &nwritten);
+		ssize_t outlen = tr == TR_OK ? (ssize_t)nwritten : 0;
 
-	if(tr != TR_OK || outlen <= 0) {
-		if(tr == TR_WANT_WRITE || (tr == TR_OK && outlen <= 0)) {
-			logger(DEBUG_META, LOG_DEBUG, "Sending %d bytes to %s (%s) would block", c->outbuf.len - c->outbuf.offset, c->name, c->hostname);
-			return;
-		} else if(tr == TR_EOF) {
-			logger(DEBUG_CONNECTIONS, LOG_NOTICE, "Connection closed by %s (%s)", c->name, c->hostname);
+		if(tr != TR_OK || outlen <= 0) {
+			if(tr == TR_WANT_WRITE || (tr == TR_OK && outlen <= 0)) {
+				logger(DEBUG_META, LOG_DEBUG, "Sending %d bytes to %s (%s) would block", c->outbuf.len - c->outbuf.offset, c->name, c->hostname);
+			} else {
+				if(tr == TR_EOF) {
+					logger(DEBUG_CONNECTIONS, LOG_NOTICE, "Connection closed by %s (%s)", c->name, c->hostname);
+				} else {
+					logger(DEBUG_CONNECTIONS, LOG_ERR, "Could not send %d bytes of data to %s (%s)", c->outbuf.len - c->outbuf.offset, c->name, c->hostname);
+				}
+
+				terminate_connection(c, c->edge);
+				return;
+			}
 		} else {
-			logger(DEBUG_CONNECTIONS, LOG_ERR, "Could not send %d bytes of data to %s (%s)", c->outbuf.len - c->outbuf.offset, c->name, c->hostname);
+			buffer_read(&c->outbuf, outlen);
 		}
-
-		terminate_connection(c, c->edge);
-		return;
 	}
 
-	buffer_read(&c->outbuf, outlen);
+	/* 事件兴趣合并：meta outbuf 或传输层内部队列任一待写都需要 IO_WRITE。 */
+	bool want_write = c->outbuf.len > c->outbuf.offset;
 
-	if(!c->outbuf.len) {
-		io_set(&c->io, IO_READ);
+	if(t && (transport_want_events(t) & IO_WRITE)) {
+		want_write = true;
 	}
+
+	io_set(&c->io, IO_READ | (want_write ? IO_WRITE : 0));
 }
 
 static void handle_meta_io(void *data, int flags) {
@@ -632,7 +644,34 @@ static void handle_meta_io(void *data, int flags) {
 		}
 
 		c->status.connecting = false;
-		finish_connecting(c);
+	}
+
+	/* 传输层握手阶段（ws/tls）：raw 立即完成，行为与既有路径一致；
+	   ws 需先完成 HTTP Upgrade 才允许 meta 协议字节流出。 */
+	if(!c->transport_ready) {
+		transport_t *t = connection_transport(c);
+
+		if(t && !transport_handshake_done(t)) {
+			tr_result_t tr = transport_handshake_step(t);
+
+			if(tr == TR_ERR || tr == TR_EOF) {
+				logger(DEBUG_CONNECTIONS, LOG_NOTICE, "Transport handshake with %s (%s) failed", c->name, c->hostname);
+				terminate_connection(c, false);
+				return;
+			}
+
+			io_set(&c->io, transport_want_events(t));
+
+			if(!transport_handshake_done(t)) {
+				return;
+			}
+		}
+
+		c->transport_ready = true;
+
+		if(c->outgoing) {
+			finish_connecting(c);
+		}
 	}
 
 	if(flags & IO_WRITE) {
@@ -670,6 +709,28 @@ static void build_outgoing_endpoints(outgoing_t *outgoing) {
 			}
 
 			continue;
+		}
+
+		/* 叠加 host 配置中的 WebSocketHost / WebSocketHeader / CA 设置。 */
+		if(get_config_string(lookup_config(config_tree, "WebSocketHost"), &ep->host_override)) {
+			/* 已赋值 */
+		}
+
+		get_config_string(lookup_config(config_tree, "WebSocketCAFile"), &ep->ca_file);
+		get_config_bool(lookup_config(config_tree, "WebSocketInsecure"), &ep->insecure);
+
+		for(config_t *hcfg = lookup_config(config_tree, "WebSocketHeader"); hcfg; hcfg = lookup_config_next(config_tree, hcfg)) {
+			char *hdr = NULL;
+
+			if(!get_config_string(hcfg, &hdr)) {
+				continue;
+			}
+
+			if(!ep->headers) {
+				ep->headers = list_alloc((list_action_t)free);
+			}
+
+			list_insert_tail(ep->headers, hdr);
 		}
 
 		if(!outgoing->endpoints) {
@@ -830,6 +891,24 @@ begin:
 		c->ep_scheme = outgoing->ep_attempt->scheme;
 		c->ep_host = xstrdup(outgoing->ep_attempt->host);
 		c->ep_path = xstrdup(outgoing->ep_attempt->path);
+
+		if(c->ep_scheme == EP_WS) {
+			if(proxytype) {
+				logger(DEBUG_ALWAYS, LOG_WARNING, "WebSocket over proxy is not yet supported; connecting raw to %s", c->ep_host);
+			} else {
+				char *port = NULL;
+				sockaddr2str(&c->address, NULL, &port);
+				transport_t *raw = transport_raw_new(c->socket);
+				c->transport = transport_ws_client_new(raw, c->ep_host, port ? port : "80",
+				                                     c->ep_path, outgoing->ep_attempt->host_override,
+				                                     outgoing->ep_attempt->headers);
+				free(port);
+
+				if(websocket_ping_interval > 0) {
+					transport_ws_set_ping_interval(c->transport, websocket_ping_interval);
+				}
+			}
+		}
 	} else {
 		c->ep_scheme = EP_RAW;
 	}

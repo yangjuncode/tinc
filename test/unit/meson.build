@@ -68,6 +68,9 @@ tests = {
   'endpoint': {
     'code': 'test_endpoint.c',
   },
+  'websocket': {
+    'code': 'test_websocket.c',
+  },
   'proxy': {
     'code': 'test_proxy.c',
   },

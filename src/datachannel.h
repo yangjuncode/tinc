@@ -59,6 +59,7 @@ extern void datachannel_reload_config(void);
 extern void datachannel_update_node_config(node_t *node, splay_tree_t *config);
 extern bool datachannel_node_enabled(node_t *node);
 extern datachannel_sniff_result_t datachannel_sniff(connection_t *c);
+extern datachannel_sniff_result_t datachannel_convert_ws(connection_t *c);
 extern void datachannel_periodic(void);
 extern void datachannel_peer_connected(node_t *node);
 extern void datachannel_peer_disconnected(node_t *node);

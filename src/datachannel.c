@@ -18,6 +18,7 @@
 */
 
 #include "system.h"
+#include "transport.h"
 
 #include <inttypes.h>
 
@@ -262,6 +263,7 @@ typedef enum dc_state_t {
 typedef struct datachannel_t {
 	io_t io;
 	int socket;
+	transport_t *transport;         /* 非 NULL 时经传输链收发（TDC1 over WebSocket） */
 	bool outgoing;
 	datachannel_role_t role;
 	dc_state_t state;
@@ -456,6 +458,10 @@ static void dc_update_io(datachannel_t *dc) {
 		flags |= IO_WRITE;
 	}
 
+	if(dc->transport && (transport_want_events(dc->transport) & IO_WRITE)) {
+		flags |= IO_WRITE;
+	}
+
 	io_set(&dc->io, flags);
 }
 
@@ -469,7 +475,11 @@ static void free_datachannel(const void *data) {
 	io_del(&dc->io);
 	timeout_del(&dc->timeout);
 
-	if(dc->socket >= 0) {
+	if(dc->transport) {
+		transport_free_chain(dc->transport);
+		dc->transport = NULL;
+		dc->socket = -1;
+	} else if(dc->socket >= 0) {
 		closesocket(dc->socket);
 	}
 
@@ -519,6 +529,15 @@ static bool dc_abnormal_close_needs_rst(const datachannel_t *dc, const char *rea
 }
 
 static void dc_close_socket(datachannel_t *dc, bool reset) {
+	if(dc->transport) {
+		/* ws 链底层 raw 拥有 fd；RST 仅适用于裸 TCP 打洞通道，ws 直接正常关闭。 */
+		(void)reset;
+		transport_free_chain(dc->transport);
+		dc->transport = NULL;
+		dc->socket = -1;
+		return;
+	}
+
 	if(dc->socket < 0) {
 		return;
 	}
@@ -666,17 +685,40 @@ static void dc_retry_callback(void *data) {
 }
 
 static bool dc_flush(datachannel_t *dc) {
-	while(dc->outbuf.len > dc->outbuf.offset) {
-		ssize_t outlen = send(dc->socket, dc->outbuf.data + dc->outbuf.offset, dc->outbuf.len - dc->outbuf.offset, 0);
+	if(dc->transport) {
+		transport_flush(dc->transport);
+	}
 
-		if(outlen <= 0) {
-			if(outlen < 0 && sockwouldblock(sockerrno)) {
-				break;
+	while(dc->outbuf.len > dc->outbuf.offset) {
+		ssize_t outlen;
+
+		if(dc->transport) {
+			size_t nwritten = 0;
+			tr_result_t tr = transport_write(dc->transport, dc->outbuf.data + dc->outbuf.offset, dc->outbuf.len - dc->outbuf.offset, &nwritten);
+
+			if(tr != TR_OK || !nwritten) {
+				if(tr == TR_WANT_WRITE || (tr == TR_OK && !nwritten)) {
+					break;
+				}
+
+				dc->write_error = true;
+				dc_defer_close(dc, "transport write error");
+				return false;
 			}
 
-			dc->write_error = true;
-			dc_defer_close(dc, outlen == 0 ? "socket closed while writing" : "socket write error");
-			return false;
+			outlen = (ssize_t)nwritten;
+		} else {
+			outlen = send(dc->socket, dc->outbuf.data + dc->outbuf.offset, dc->outbuf.len - dc->outbuf.offset, 0);
+
+			if(outlen <= 0) {
+				if(outlen < 0 && sockwouldblock(sockerrno)) {
+					break;
+				}
+
+				dc->write_error = true;
+				dc_defer_close(dc, outlen == 0 ? "socket closed while writing" : "socket write error");
+				return false;
+			}
 		}
 
 		dc->tx_bytes += (uint64_t)outlen;
@@ -1240,15 +1282,33 @@ static void dc_handle_io_inner(datachannel_t *dc, int flags) {
 			wanted = sizeof(buf);
 		}
 
-		ssize_t inlen = recv(dc->socket, buf, wanted, 0);
+		ssize_t inlen;
 
-		if(inlen <= 0) {
-			if(inlen < 0 && sockwouldblock(sockerrno)) {
+		if(dc->transport) {
+			size_t nread = 0;
+			tr_result_t tr = transport_read(dc->transport, buf, wanted, &nread);
+
+			if(tr == TR_WANT_READ) {
 				return;
 			}
 
-			dc_close(dc, inlen == 0 ? "connection closed" : sockstrerror(sockerrno));
-			return;
+			if(tr != TR_OK || !nread) {
+				dc_close(dc, tr == TR_EOF ? "connection closed" : "transport read error");
+				return;
+			}
+
+			inlen = (ssize_t)nread;
+		} else {
+			inlen = recv(dc->socket, buf, wanted, 0);
+
+			if(inlen <= 0) {
+				if(inlen < 0 && sockwouldblock(sockerrno)) {
+					return;
+				}
+
+				dc_close(dc, inlen == 0 ? "connection closed" : sockstrerror(sockerrno));
+				return;
+			}
 		}
 
 		buffer_add(&dc->inbuf, buf, (uint32_t)inlen);
@@ -1425,11 +1485,54 @@ datachannel_sniff_result_t datachannel_sniff(connection_t *c) {
 	dc->role = DC_ROLE_DIRECT; /* 前导行验证后按 mode 修正。 */
 	dc->state = DC_WAIT_PEER_PREAMBLE;
 	dc->deadline = now.tv_sec + 5;
+
+	/* fd 所有权移交 dc：传输链（handle_meta_io 握手门可能已预建 raw 层）
+	   必须先摘除该 fd，否则 free_connection 的 transport_free_chain 会关闭它。 */
+	if(c->transport) {
+		transport_detach_fd(c->transport, c->socket);
+	}
+
 	c->socket = -1;
 	connection_del(c);
 
 	io_add(&dc->io, dc_handle_io, dc, dc->socket, IO_READ);
 	logger(DEBUG_CONNECTIONS, LOG_DEBUG, "Accepted incoming TDC1 data channel probe");
+	return DC_SNIFF_CONVERTED;
+}
+
+/* ws 升级后内部递归嗅探命中 TDC1：窃取连接的 transport 链与已预读字节移交 dc。
+   与裸 TCP 转换的差异仅在于字节流经 ws 解帧层，TDC1 前导/认证/帧格式不变。 */
+datachannel_sniff_result_t datachannel_convert_ws(connection_t *c) {
+	if(!c || !c->transport) {
+		return DC_SNIFF_META;
+	}
+
+	datachannel_t *dc = dc_alloc();
+	dc->socket = c->socket;
+	dc->transport = c->transport;
+	dc->outgoing = false;
+	dc->role = DC_ROLE_DIRECT; /* 前导行验证后按 mode 修正。 */
+	dc->state = DC_WAIT_PEER_PREAMBLE;
+	dc->deadline = now.tv_sec + 5;
+
+	size_t prelen = c->inbuf.len - c->inbuf.offset;
+
+	if(prelen) {
+		buffer_add(&dc->inbuf, c->inbuf.data + c->inbuf.offset, prelen);
+	}
+
+	c->socket = -1;
+	c->transport = NULL;
+	connection_del(c);
+
+	io_add(&dc->io, dc_handle_io, dc, dc->socket, IO_READ);
+	logger(DEBUG_CONNECTIONS, LOG_DEBUG, "Accepted incoming TDC1 data channel over WebSocket");
+
+	/* 前导行字节可能已随升级请求同帧到达，立即处理避免停摆。 */
+	if(prelen) {
+		dc_process_input(dc);
+	}
+
 	return DC_SNIFF_CONVERTED;
 }
 

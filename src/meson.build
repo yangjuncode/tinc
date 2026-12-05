@@ -155,6 +155,7 @@ src_tincd = [
   'pathctl.c',
   'sha1.c',
   'transport.c',
+  'websocket.c',
   'wsframe.c',
   'tcppunch.c',
   'control.c',

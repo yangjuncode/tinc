@@ -41,6 +41,7 @@ if os_name == 'linux'
     'datachannel.py',
     'tcp_punch.py',
     'prefer_tcp.py',
+    'websocket.py',
     'device_raw_socket.py',
     'device_tap.py',
     'ns_ping.py',

@@ -134,6 +134,10 @@ int udp_discovery_keepalive_interval = 10;
 int udp_discovery_interval = 2;
 bool prefer_tcp_global = false;
 
+bool websocket_server_enabled = true;
+char *websocket_path;
+int websocket_ping_interval = 25;
+
 bool prefer_tcp(const node_t *n) {
 	if(n && n->prefer_tcp >= 0) {
 		return n->prefer_tcp == 1;

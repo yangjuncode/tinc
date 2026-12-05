@@ -1,0 +1,137 @@
+#!/usr/bin/env python3
+
+"""P2c WebSocket 集成测试：meta 连接经 ws:// 升级建立，错误路径回 404 伪装。"""
+
+import time
+import typing as T
+
+from testlib import check, cmd, external as ext, template, util
+from testlib.log import log
+from testlib.proc import Script, Tinc
+from testlib.test import Test
+
+util.require_root()
+util.require_command("ip", "netns", "list")
+util.require_path("/dev/net/tun")
+
+MASK = 24
+IP_A = "192.168.31.1"
+IP_B = "192.168.31.2"
+
+
+def wait_for_log(node: Tinc, text: str, timeout: float = 10.0) -> None:
+    deadline = time.monotonic() + timeout
+    path = node.sub("log")
+
+    while time.monotonic() < deadline:
+        try:
+            with open(path, encoding="utf-8", errors="replace") as logfile:
+                if text in logfile.read():
+                    return
+        except FileNotFoundError:
+            pass
+        time.sleep(0.05)
+
+    raise AssertionError(f"timeout waiting for {text!r} in {path}")
+
+
+def log_has(node: Tinc, text: str) -> bool:
+    try:
+        with open(node.sub("log"), encoding="utf-8", errors="replace") as logfile:
+            return text in logfile.read()
+    except FileNotFoundError:
+        return False
+
+
+def start_node(node: Tinc) -> None:
+    new_script = Script.TINC_UP.name not in node._scripts
+    if new_script:
+        node.add_script(Script.TINC_UP)
+
+    tinc_up = node[Script.TINC_UP]
+    node.cmd("start", "--logfile", node.sub("log"), "-d5")
+    tinc_up.wait()
+
+    if new_script:
+        tinc_up.disable()
+
+    node._port = node.read_port()
+    node.cmd("set", "Port", str(node._port))
+
+
+def init_node(ctx: Test, ip_addr: str, extra: str = "") -> Tinc:
+    node = ctx.node()
+    assert ext.netns_add(node.name)
+    node.cmd(stdin=f"""
+        init {node}
+        set Port 0
+        set Subnet {ip_addr}
+        set Interface {node}
+        set AutoConnect no
+        set DataChannel auto
+        {extra}
+    """)
+    node.add_script(Script.TINC_UP, template.make_netns_config(node.name, ip_addr, MASK))
+    return node
+
+
+def set_ws_address(node: Tinc, peer: Tinc, port: int, path: str) -> None:
+    """在 node 的 hosts/peer 文件中写入 ws:// 地址（替换 localhost 行）。"""
+    host_file = node.sub("hosts", peer.name)
+    with open(host_file, encoding="utf-8") as f:
+        lines = [ln for ln in f.read().splitlines() if not ln.startswith("Address")]
+    lines.append(f"Address = ws://127.0.0.1:{port}{path}")
+    with open(host_file, "w", encoding="utf-8") as f:
+        f.write("\n".join(lines) + "\n")
+
+
+def test_meta_over_ws(ctx: Test) -> None:
+    """ws:// 端点上 meta 连接经 HTTP Upgrade 建立并承载流量。"""
+    foo = init_node(ctx, IP_A, "set WebSocketPath /tinc")
+    bar = init_node(ctx, IP_B)
+
+    foo.add_script(bar.script_up)
+    start_node(foo)
+    cmd.exchange(foo, bar)
+    set_ws_address(bar, foo, foo._port, "/tinc")
+    bar.add_script(foo.script_up)
+    bar.cmd("add", "ConnectTo", foo.name)
+    start_node(bar)
+    foo[bar.script_up].wait()
+    bar[foo.script_up].wait()
+
+    # 服务端日志出现 WS 升级证据；若裸 TCP meta 直连则不会有此行。
+    wait_for_log(foo, "WebSocket upgrade attempt")
+
+    # meta 建立后流量可达。
+    assert ext.ping(IP_B, foo.name)
+
+    log.info("meta over WebSocket established and carries traffic")
+
+
+def test_wrong_path_404(ctx: Test) -> None:
+    """路径不匹配：服务端回 404 伪装页，客户端升级失败，meta 不建立。"""
+    foo = init_node(ctx, IP_A, "set WebSocketPath /tinc")
+    bar = init_node(ctx, IP_B)
+
+    foo.add_script(bar.script_up)
+    start_node(foo)
+    cmd.exchange(foo, bar)
+    set_ws_address(bar, foo, foo._port, "/wrong")
+    bar.add_script(foo.script_up)
+    bar.cmd("add", "ConnectTo", foo.name)
+    start_node(bar)
+
+    # 客户端日志应见证非 101 拒绝；服务端不应出现成功升级后的 meta ID。
+    wait_for_log(bar, "WebSocket upgrade rejected", timeout=10.0)
+    time.sleep(2)
+    check.false(log_has(foo, "became reachable"))
+
+    log.info("wrong path correctly rejected with 404 camouflage")
+
+
+with Test("WebSocket meta upgrade") as context:
+    test_meta_over_ws(context)
+
+with Test("WebSocket wrong path 404") as context:
+    test_wrong_path_404(context)
