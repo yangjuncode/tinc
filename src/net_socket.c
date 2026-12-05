@@ -671,6 +671,44 @@ static void handle_meta_io(void *data, int flags) {
 
 		c->transport_ready = true;
 
+		/* 反代 XFF 采信（设计 §5.3）：ws 入站、源地址命中 WebSocketTrustProxy、
+		   升级请求携带 X-Forwarded-For 时，以最左条目替换对端观测地址（端口未知置 0）。
+		   仅影响日志/观测；TCP_ADDR_INFO 对 ws 连接本就保守禁用，不受影响。 */
+		if(!c->outgoing && c->ws_upgraded) {
+			const char *xff = transport_ws_xff(connection_transport(c));
+
+			if(xff && ws_trust_proxy_match(&c->address)) {
+				char tok[128];
+				size_t tl = 0;
+
+				while(xff[tl] && xff[tl] != ',' && tl < sizeof(tok) - 1) {
+					tok[tl] = xff[tl];
+					tl++;
+				}
+
+				tok[tl] = 0;
+
+				while(tl && (tok[tl - 1] == ' ' || tok[tl - 1] == '\t')) {
+					tok[--tl] = 0;
+				}
+
+				char *ts = tok;
+
+				while(*ts == ' ' || *ts == '\t') {
+					ts++;
+				}
+
+				sockaddr_t xa = str2sockaddr(ts, "0");
+
+				if(xa.sa.sa_family == AF_INET || xa.sa.sa_family == AF_INET6) {
+					logger(DEBUG_CONNECTIONS, LOG_NOTICE, "Using X-Forwarded-For address %s for proxied connection from %s", ts, c->hostname);
+					c->address = xa;
+					free(c->hostname);
+					c->hostname = sockaddr2hostname(&c->address);
+				}
+			}
+		}
+
 		if(c->outgoing) {
 			finish_connecting(c);
 		}

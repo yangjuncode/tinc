@@ -711,6 +711,17 @@ outgoing wss:// connections. A prominent warning is logged when active.
 Host header value for outgoing WebSocket upgrades; may be overridden per host.
 .It Va WebSocketHeader Li = Ar header
 Additional HTTP header for outgoing WebSocket upgrades; may be given multiple times.
+.It Va WebSocketTrustProxy Li = Ar address Ns Op / Ns Ar prefixlen
+Trusted reverse proxy source address (optionally a CIDR prefix); may be given multiple times.
+Only when the source address of an inbound WebSocket connection matches one of these entries
+will tinc honor the
+.Sy X-Forwarded-For
+header carried in the upgrade request, using its leftmost address as the observed
+peer address for logging.
+This is intended for deployments behind a TLS-terminating reverse proxy such as nginx or Caddy.
+When unset (the default), X-Forwarded-For is always ignored.
+Note that TCP address observation for hole punching is never trusted on WebSocket
+connections regardless of this setting.
 .El
 .Sh HOST CONFIGURATION FILES
 The host configuration files contain all information needed

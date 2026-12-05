@@ -427,6 +427,20 @@ bool setup_myself_reloadable(void) {
 
 	get_config_int(lookup_config(&config_tree, "WebSocketPingInterval"), &websocket_ping_interval);
 
+	ws_trust_proxy_reset();
+
+	for(config_t *cfg = lookup_config(&config_tree, "WebSocketTrustProxy"); cfg; cfg = lookup_config_next(&config_tree, cfg)) {
+		char *spec = NULL;
+
+		if(get_config_string(cfg, &spec)) {
+			if(!ws_trust_proxy_add(spec)) {
+				logger(DEBUG_ALWAYS, LOG_WARNING, "Ignoring invalid WebSocketTrustProxy entry: %s", spec);
+			}
+
+			free(spec);
+		}
+	}
+
 	get_config_string(lookup_config(&config_tree, "TLSCertFile"), &tls_cert_file);
 	get_config_string(lookup_config(&config_tree, "TLSKeyFile"), &tls_key_file);
 

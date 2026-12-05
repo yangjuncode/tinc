@@ -30,4 +30,7 @@ bool transport_ws_rejected(const transport_t *t);
 /* 设置 ping 间隔（秒，0=禁用）；在层创建后调用，依赖事件循环。 */
 void transport_ws_set_ping_interval(transport_t *t, int seconds);
 
+/* 服务端：升级请求中的 X-Forwarded-For 头值（无则 NULL）。 */
+const char *transport_ws_xff(const transport_t *t);
+
 #endif

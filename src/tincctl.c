@@ -1749,6 +1749,7 @@ const var_t variables[] = {
 	{"WebSocketPingInterval", VAR_SERVER | VAR_SAFE},
 	{"WebSocketHost", VAR_SERVER | VAR_HOST | VAR_SAFE},
 	{"WebSocketHeader", VAR_SERVER | VAR_HOST | VAR_SAFE | VAR_MULTIPLE},
+	{"WebSocketTrustProxy", VAR_SERVER | VAR_SAFE | VAR_MULTIPLE},
 	{"WebSocketCAFile", VAR_SERVER | VAR_HOST | VAR_SAFE},
 	{"WebSocketInsecure", VAR_SERVER | VAR_HOST | VAR_SAFE},
 	{"TLSCertFile", VAR_SERVER | VAR_SAFE},

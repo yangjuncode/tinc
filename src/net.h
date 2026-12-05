@@ -148,6 +148,9 @@ extern bool prefer_tcp_global;
 extern bool websocket_server_enabled;
 extern char *websocket_path;
 extern int websocket_ping_interval;
+extern bool ws_trust_proxy_add(const char *spec);
+extern void ws_trust_proxy_reset(void);
+extern bool ws_trust_proxy_match(const sockaddr_t *sa);
 extern char *tls_cert_file;
 extern char *tls_key_file;
 

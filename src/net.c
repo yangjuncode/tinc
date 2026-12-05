@@ -33,6 +33,7 @@
 #include "crypto.h"
 #include "graph.h"
 #include "logger.h"
+#include "netutl.h"
 #include "meta.h"
 #include "names.h"
 #include "multipath.h"
@@ -751,4 +752,100 @@ int main_loop(void) {
 	timeout_del(&pingtimer);
 
 	return 0;
+}
+
+/* WebSocketTrustProxy：可信反代地址前缀表（设计 §5.3）。
+   仅当 ws 入站连接源地址匹配表项时才采信 X-Forwarded-For。 */
+#define WS_TRUST_PROXY_MAX 16
+
+static struct {
+	sockaddr_t addr;
+	int prefixlen;          /* 位数；v4 缺省 32，v6 缺省 128 */
+} ws_trust_proxy[WS_TRUST_PROXY_MAX];
+static int ws_trust_proxy_count = 0;
+
+/* 解析 "addr[/prefix]" 追加表项；格式错误或表满返回 false。 */
+bool ws_trust_proxy_add(const char *spec) {
+	if(ws_trust_proxy_count >= WS_TRUST_PROXY_MAX) {
+		return false;
+	}
+
+	char buf[128];
+	snprintf(buf, sizeof(buf), "%s", spec);
+	char *slash = strchr(buf, '/');
+	int prefix = -1;
+
+	if(slash) {
+		*slash = 0;
+		prefix = atoi(slash + 1);
+	}
+
+	sockaddr_t sa = str2sockaddr(buf, "0");
+
+	if(sa.sa.sa_family != AF_INET && sa.sa.sa_family != AF_INET6) {
+		return false;
+	}
+
+	int maxbits = sa.sa.sa_family == AF_INET ? 32 : 128;
+
+	if(prefix < 0) {
+		prefix = maxbits;
+	}
+
+	if(prefix > maxbits) {
+		return false;
+	}
+
+	ws_trust_proxy[ws_trust_proxy_count].addr = sa;
+	ws_trust_proxy[ws_trust_proxy_count].prefixlen = prefix;
+	ws_trust_proxy_count++;
+	return true;
+}
+
+void ws_trust_proxy_reset(void) {
+	ws_trust_proxy_count = 0;
+}
+
+/* 按位前缀匹配（大小端无关：逐字节前导全等 + 残余位掩码）。 */
+static bool prefix_match(const uint8_t *a, const uint8_t *b, int bits) {
+	int full = bits / 8, rem = bits % 8;
+
+	if(full && memcmp(a, b, full)) {
+		return false;
+	}
+
+	if(rem) {
+		uint8_t mask = (uint8_t)(0xff << (8 - rem));
+
+		if((a[full] & mask) != (b[full] & mask)) {
+			return false;
+		}
+	}
+
+	return true;
+}
+
+bool ws_trust_proxy_match(const sockaddr_t *sa) {
+	if(!sa || !ws_trust_proxy_count) {
+		return false;
+	}
+
+	for(int i = 0; i < ws_trust_proxy_count; i++) {
+		const sockaddr_t *t = &ws_trust_proxy[i].addr;
+
+		if(t->sa.sa_family != sa->sa.sa_family) {
+			continue;
+		}
+
+		if(sa->sa.sa_family == AF_INET) {
+			/* 网络序字节天然高位在前，直接按字节做前缀比较。 */
+			if(prefix_match((const uint8_t *)&sa->in.sin_addr, (const uint8_t *)&t->in.sin_addr, ws_trust_proxy[i].prefixlen)) {
+				return true;
+			}
+		} else if(prefix_match((const uint8_t *)&sa->in6.sin6_addr, (const uint8_t *)&t->in6.sin6_addr, ws_trust_proxy[i].prefixlen)) {
+			return true;
+		}
+	}
+
+	return false;
 }

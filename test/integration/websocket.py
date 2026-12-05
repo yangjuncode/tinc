@@ -181,3 +181,64 @@ with Test("TDC1 over WebSocket") as context:
 
 with Test("WebSocket wrong path 404") as context:
     test_wrong_path_404(context)
+
+
+def test_xff_trust_proxy(ctx: Test) -> None:
+    """XFF 采信（设计 §5.3）：源命中 WebSocketTrustProxy 时替换观测地址，未配置则忽略。"""
+    # 服务端 foo 信任整个 IPv4 loopback 段（测试直连源即 127.0.0.1）。
+    foo = init_node(ctx, IP_A, "set WebSocketTrustProxy 127.0.0.0/8")
+    bar = init_node(ctx, IP_B)
+
+    foo.add_script(bar.script_up)
+    start_node(foo)
+    cmd.exchange(foo, bar)
+    set_ws_address(bar, foo, foo._port, "/")
+
+    # 客户端注入伪造 XFF 头（模拟反代追加）。
+    host_file = bar.sub("hosts", foo.name)
+    with open(host_file, "a", encoding="utf-8") as f:
+        f.write("WebSocketHeader = X-Forwarded-For: 203.0.113.7\n")
+
+    bar.add_script(foo.script_up)
+    bar.cmd("add", "ConnectTo", foo.name)
+    start_node(bar)
+    foo[bar.script_up].wait()
+    bar[foo.script_up].wait()
+
+    wait_for_log(foo, "Using X-Forwarded-For address 203.0.113.7", timeout=8.0)
+    log.info("XFF accepted from trusted proxy source")
+
+
+def test_xff_untrusted_ignored(ctx: Test) -> None:
+    """未配置 WebSocketTrustProxy 时 XFF 一律不采信。"""
+    foo = init_node(ctx, IP_A)
+    bar = init_node(ctx, IP_B)
+
+    foo.add_script(bar.script_up)
+    start_node(foo)
+    cmd.exchange(foo, bar)
+    set_ws_address(bar, foo, foo._port, "/")
+
+    host_file = bar.sub("hosts", foo.name)
+    with open(host_file, "a", encoding="utf-8") as f:
+        f.write("WebSocketHeader = X-Forwarded-For: 203.0.113.9\n")
+
+    bar.add_script(foo.script_up)
+    bar.cmd("add", "ConnectTo", foo.name)
+    start_node(bar)
+    foo[bar.script_up].wait()
+    bar[foo.script_up].wait()
+
+    wait_for_log(foo, "WebSocket upgrade attempt", timeout=8.0)
+
+    if log_has(foo, "X-Forwarded-For address 203.0.113.9"):
+        raise AssertionError("XFF must be ignored without WebSocketTrustProxy")
+
+    log.info("XFF ignored without trust configuration")
+
+
+with Test("XFF trusted proxy") as context:
+    test_xff_trust_proxy(context)
+
+with Test("XFF untrusted ignored") as context:
+    test_xff_untrusted_ignored(context)

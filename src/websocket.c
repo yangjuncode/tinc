@@ -57,6 +57,7 @@ typedef struct ws_priv_t {
 	timeout_t ping_ev;
 	int ping_interval;
 	bool ping_armed;
+	char xff[128];          /* 服务端：升级请求中的 X-Forwarded-For 头值（有界截断） */
 } ws_priv_t;
 
 /* 逐行查找 HTTP 头（头名在行首，大小写不敏感）。返回 value 起始指针（跳过前导空格），
@@ -325,6 +326,15 @@ static bool ws_server_validate(transport_t *t, const char *headers, char key_out
 
 	memcpy(key_out, keyp, klen);
 	key_out[klen] = 0;
+		size_t xlen = 0;
+	const char *xfp = ws_find_header(headers, "X-Forwarded-For", &xlen);
+
+	if(xfp && xlen) {
+		size_t copy = xlen < sizeof(p->xff) - 1 ? xlen : sizeof(p->xff) - 1;
+		memcpy(p->xff, xfp, copy);
+		p->xff[copy] = 0;
+	}
+
 	return true;
 }
 
@@ -813,4 +823,15 @@ void transport_ws_set_ping_interval(transport_t *t, int seconds) {
 			seconds, 0
 		});
 	}
+}
+
+/* 服务端：返回升级请求中捕获的 X-Forwarded-For 头值（无则 NULL）。
+   采信与否由调用方按 WebSocketTrustProxy 判定。 */
+const char *transport_ws_xff(const transport_t *t) {
+	if(!t || t->ops != &ws_ops || !t->priv) {
+		return NULL;
+	}
+
+	const ws_priv_t *p = t->priv;
+	return p->xff[0] ? p->xff : NULL;
 }
