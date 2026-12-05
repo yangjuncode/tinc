@@ -42,6 +42,7 @@ if os_name == 'linux'
     'tcp_punch.py',
     'prefer_tcp.py',
     'websocket.py',
+    'ws_proxy.py',
     'wss_tls.py',
     'multipath.py',
     'adaptive.py',
