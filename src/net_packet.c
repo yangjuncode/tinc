@@ -1073,8 +1073,9 @@ bool send_sptps_data(node_t *to, node_t *from, int type, const void *data, size_
 	               && active_send_ctx.pinned_path_id == MP_PATH_UDP_DIRECT;
 
 	/* 活跃 TDC1 数据通道建立后立即承载业务数据；握手仍走 meta 控制路径。
-	   PreferTCP 时 UDP 探测也无意义，一并优先走 TDC1。 */
-	if(!pin_udp && type != SPTPS_HANDSHAKE && (type != PKT_PROBE || prefer_tcp(to)) && datachannel_send_datagram(to, from, data, len)) {
+	   PreferTCP 时 UDP 探测也无意义，一并优先走 TDC1。
+	   MultipathMode = udp 时强制只走 UDP 直路径，不使用数据通道。 */
+	if(!pin_udp && multipath_mode_effective(to) != MP_MODE_UDP && type != SPTPS_HANDSHAKE && (type != PKT_PROBE || prefer_tcp(to)) && datachannel_send_datagram(to, from, data, len)) {
 		logger(DEBUG_TRAFFIC, LOG_INFO, "Sending packet from %s (%s) to %s (%s) via TDC1", from->name, from->hostname, to->name, to->hostname);
 		return true;
 	}

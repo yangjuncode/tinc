@@ -9,15 +9,18 @@
 
 #include <time.h>
 
+#include "conf.h"
 #include "logger.h"
 #include "multipath.h"
 #include "net.h"
 #include "node.h"
 #include "pathctl.h"
 #include "protocol.h"
+#include "splay_tree.h"
 #include "xalloc.h"
 
 bool multipath_enabled = true;
+static int multipath_mode_global = MP_MODE_SINGLE;
 
 uint64_t mp_now_us(void) {
 	struct timespec ts;
@@ -407,4 +410,98 @@ int mp_dump_path(node_t *n, char *buf, int buflen) {
 }
 
 void multipath_init(void) {
+}
+
+/* 解析 MultipathMode 文本；非法值返回 -1。 */
+static int mp_parse_mode(const char *value) {
+	if(!value) {
+		return -1;
+	}
+
+	if(!strcasecmp(value, "single")) {
+		return MP_MODE_SINGLE;
+	}
+
+	if(!strcasecmp(value, "adaptive")) {
+		return MP_MODE_ADAPTIVE;
+	}
+
+	if(!strcasecmp(value, "udp")) {
+		return MP_MODE_UDP;
+	}
+
+	if(!strcasecmp(value, "tcp")) {
+		return MP_MODE_TCP;
+	}
+
+	if(!strcasecmp(value, "redundant")) {
+		return MP_MODE_REDUNDANT;
+	}
+
+	return -1;
+}
+
+static void mp_warn_experimental(const char *where, int mode) {
+	if(mode == MP_MODE_ADAPTIVE || mode == MP_MODE_REDUNDANT) {
+		logger(DEBUG_ALWAYS, LOG_WARNING,
+		       "MultipathMode %s (%s) is experimental: reorder feedback (PATH_REORDER) is not implemented yet, falling back to single-path behavior",
+		       mode == MP_MODE_ADAPTIVE ? "adaptive" : "redundant", where);
+	}
+}
+
+multipath_mode_t multipath_mode_effective(const node_t *node) {
+	int mode = node && node->multipath_mode >= 0 ? node->multipath_mode : multipath_mode_global;
+
+	/* 实验模式在重排反馈门槛实现前按 single 处理（设计 §6.4 安全降级）。 */
+	if(mode == MP_MODE_ADAPTIVE || mode == MP_MODE_REDUNDANT) {
+		return MP_MODE_SINGLE;
+	}
+
+	return (multipath_mode_t)mode;
+}
+
+void multipath_update_node_config(node_t *node, splay_tree_t *config) {
+	if(!node || !config) {
+		return;
+	}
+
+	node->multipath_mode = -1;
+	char *value = NULL;
+
+	if(get_config_string(lookup_config(config, "MultipathMode"), &value)) {
+		int mode = mp_parse_mode(value);
+
+		if(mode >= 0) {
+			node->multipath_mode = mode;
+			mp_warn_experimental(node->name, mode);
+		} else {
+			logger(DEBUG_ALWAYS, LOG_WARNING, "Invalid MultipathMode value %s for node %s, ignoring", value, node->name);
+		}
+
+		free(value);
+	}
+}
+
+void multipath_reload_config(void) {
+	bool enabled = true;
+
+	if(get_config_bool(lookup_config(&config_tree, "Multipath"), &enabled)) {
+		multipath_enabled = enabled;
+	}
+
+	char *value = NULL;
+	multipath_mode_global = MP_MODE_SINGLE;
+
+	if(get_config_string(lookup_config(&config_tree, "MultipathMode"), &value)) {
+		int mode = mp_parse_mode(value);
+
+		if(mode >= 0) {
+			multipath_mode_global = mode;
+			mp_warn_experimental("global", mode);
+		} else {
+			logger(DEBUG_ALWAYS, LOG_WARNING, "Invalid global MultipathMode value %s, using single", value);
+		}
+
+		free(value);
+	}
 }

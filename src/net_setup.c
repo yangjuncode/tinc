@@ -37,6 +37,7 @@
 #include "graph.h"
 #include "logger.h"
 #include "names.h"
+#include "multipath.h"
 #include "net.h"
 #include "netutl.h"
 #include "process.h"
@@ -215,6 +216,7 @@ void load_all_nodes(void) {
 		}
 
 		datachannel_update_node_config(n, &config);
+		multipath_update_node_config(n, &config);
 
 		n->prefer_tcp = -1;
 		bool prefer_tcp_value = false;
@@ -607,6 +609,7 @@ bool setup_myself_reloadable(void) {
 	read_invitation_key();
 	datachannel_reload_config();
 	tcppunch_reload_config();
+	multipath_reload_config();
 
 	return true;
 }

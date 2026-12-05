@@ -98,3 +98,65 @@ def test_probe_and_report(ctx: Test) -> None:
 
 with Test("multipath probe and report") as context:
     test_probe_and_report(context)
+
+
+def test_multipath_disabled(ctx: Test) -> None:
+    """Multipath = no 时测量完全关闭：不产生探测计数。"""
+    foo = init_node(ctx, IP_A, "set Multipath no")
+    bar = init_node(ctx, IP_B, "set Multipath no")
+
+    foo.add_script(bar.script_up)
+    start_node(foo)
+    cmd.exchange(foo, bar)
+    bar.add_script(foo.script_up)
+    bar.cmd("add", "ConnectTo", foo.name)
+    start_node(bar)
+    foo[bar.script_up].wait()
+    bar[foo.script_up].wait()
+
+    assert ext.ping(IP_B, foo.name)
+    time.sleep(3.0)
+
+    out = dump_paths(foo)
+    log.info("dump paths with Multipath=no: %s", out.strip())
+    check.true("tx_probe=" not in out or "tx_probe=0 " in out)
+
+
+def test_mode_udp_experimental_degrades(ctx: Test) -> None:
+    """MultipathMode = adaptive/redundant 实验模式当前降级 single 并告警；节点仍正常工作。"""
+    foo = init_node(ctx, IP_A, "set MultipathMode adaptive")
+    bar = init_node(ctx, IP_B, "set MultipathMode redundant")
+
+    foo.add_script(bar.script_up)
+    start_node(foo)
+    cmd.exchange(foo, bar)
+    bar.add_script(foo.script_up)
+    bar.cmd("add", "ConnectTo", foo.name)
+    start_node(bar)
+    foo[bar.script_up].wait()
+    bar[foo.script_up].wait()
+
+    # 实验模式降级后测量仍运行（single 语义），流量正常。
+    assert ext.ping(IP_B, foo.name)
+
+    deadline = time.monotonic() + 12.0
+    out = ""
+    while time.monotonic() < deadline:
+        out = dump_paths(foo)
+        if "tx_probe=" in out:
+            break
+        time.sleep(0.5)
+    else:
+        raise AssertionError(f"expected measurement active in degraded single mode, got: {out!r}")
+
+    with open(foo.sub("log"), encoding="utf-8", errors="replace") as logfile:
+        log_content = logfile.read()
+    if "experimental" not in log_content:
+        raise AssertionError("expected experimental degradation warning in log")
+
+
+with Test("multipath disabled") as context:
+    test_multipath_disabled(context)
+
+with Test("multipath experimental mode degrades") as context:
+    test_mode_udp_experimental_degrades(context)

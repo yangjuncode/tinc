@@ -77,6 +77,21 @@ typedef struct mp_node_state_t {
 
 extern bool multipath_enabled;
 
+/* MultipathMode 策略（设计 §6.3）：single 为正式默认；adaptive/redundant 为实验原型，
+   在 §6.4 重排反馈实现前按 single 处理；udp 强制只走 UDP（不使用数据通道）；
+   tcp 兼容 PreferTCP=yes 语义。 */
+typedef enum multipath_mode_t {
+	MP_MODE_SINGLE = 0,
+	MP_MODE_ADAPTIVE,
+	MP_MODE_UDP,
+	MP_MODE_TCP,
+	MP_MODE_REDUNDANT,
+} multipath_mode_t;
+
+extern void multipath_reload_config(void);
+extern void multipath_update_node_config(struct node_t *node, struct splay_tree_t *config);
+extern multipath_mode_t multipath_mode_effective(const struct node_t *node);
+
 void multipath_init(void);
 void multipath_node_reset(struct node_t *n);
 
