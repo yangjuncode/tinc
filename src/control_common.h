@@ -42,6 +42,7 @@ enum request_type {
 	REQ_PCAP,
 	REQ_LOG,
 	REQ_DUMP_DATACHANNELS,
+	REQ_DUMP_PUNCH,
 };
 
 #define TINC_CTL_VERSION_CURRENT 0

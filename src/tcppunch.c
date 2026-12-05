@@ -1,6 +1,7 @@
 #include "system.h"
 
 #include "conf.h"
+#include "control_common.h"
 #include "crypto.h"
 #include "datachannel.h"
 #include "event.h"
@@ -112,6 +113,10 @@ bool tcppunch_mapping_update(int family, const uint8_t local_ip[16], const void 
 		return false;
 	}
 
+	/* 映射新增或变更意味着此前因陈旧候选地址失败的打洞可能现在能成功，
+	   清除失败会话的退避等待使其立即重试（退避级数本身保留）。 */
+	bool changed = !empty->used || memcmp(empty->observed_ip, observed_ip, 16) || empty->observed_port != observed_port;
+
 	empty->used = true;
 	empty->family = family;
 	memcpy(empty->local_ip, local_ip, 16);
@@ -119,6 +124,15 @@ bool tcppunch_mapping_update(int family, const uint8_t local_ip[16], const void 
 	memcpy(empty->observed_ip, observed_ip, 16);
 	empty->observed_port = observed_port;
 	empty->updated = updated;
+
+	if(changed && punch_session_list) {
+		for list_each(punch_session_t, session, punch_session_list) {
+			if(session->state == PUNCH_FAILED) {
+				session->backoff_until = 0;
+			}
+		}
+	}
+
 	return true;
 }
 
@@ -1303,6 +1317,66 @@ static void tcppunch_timer_callback(void *data) {
 	tcppunch_periodic();
 	struct timeval tv = {0, 100000};
 	timeout_set(&punch_timer, &tv);
+}
+
+static const char *punch_state_name(punch_state_t state) {
+	switch(state) {
+	case PUNCH_IDLE: return "idle";
+	case PUNCH_REQ_SENT: return "req_sent";
+	case PUNCH_CONNECTING: return "connecting";
+	case PUNCH_HANDSHAKING: return "handshaking";
+	case PUNCH_ACTIVE: return "active";
+	case PUNCH_FAILED: return "failed";
+	}
+
+	return "unknown";
+}
+
+static void format_ip(int family, const uint8_t ip[16], char *buf, size_t len) {
+	if(family == 4) {
+		snprintf(buf, len, "%u.%u.%u.%u", ip[0], ip[1], ip[2], ip[3]);
+		return;
+	}
+
+	struct in6_addr a6;
+	memcpy(&a6, ip, 16);
+
+	if(!inet_ntop(AF_INET6, &a6, buf, (socklen_t)len)) {
+		snprintf(buf, len, "?");
+	}
+}
+
+bool dump_punch_status(connection_t *c) {
+	if(punch_session_list) {
+		for list_each(punch_session_t, session, punch_session_list) {
+			if(!session->peer) {
+				continue;
+			}
+
+			const char *initiator = session->initiator ? session->initiator->name : "-";
+			send_request(c, "%d %d SESSION %s %s %llx %u %s %ld",
+			             CONTROL, REQ_DUMP_PUNCH,
+			             session->peer->name, punch_state_name(session->state),
+			             (unsigned long long)session->sid, session->failures, initiator, (long)session->backoff_until);
+		}
+	}
+
+	for(size_t i = 0; i < TCPPUNCH_MAX_MAPPINGS; i++) {
+		if(!mappings[i].used) {
+			continue;
+		}
+
+		const node_t *observer = mappings[i].observer;
+		char ip[64];
+		format_ip(mappings[i].family, mappings[i].observed_ip, ip, sizeof(ip));
+		int hint = tcppunch_mapping_nat_hint(mappings[i].family, mappings[i].local_ip, (uint16_t)atoi(myport.tcp));
+		send_request(c, "%d %d MAPPING %s %d %s %u %d",
+		             CONTROL, REQ_DUMP_PUNCH,
+		             observer && observer->name ? observer->name : "-",
+		             mappings[i].family, ip, mappings[i].observed_port, hint);
+	}
+
+	return send_request(c, "%d %d", CONTROL, REQ_DUMP_PUNCH);
 }
 
 void tcppunch_init(void) {

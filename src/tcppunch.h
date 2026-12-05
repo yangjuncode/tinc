@@ -32,5 +32,6 @@ void tcppunch_channel_active(struct node_t *peer, uint64_t session_id, unsigned 
 bool tcppunch_tarpit_allow(const union sockaddr_t *sa);
 int tcppunch_session_order_wins(const char *init_a, uint64_t sid_a, const char *init_b, uint64_t sid_b);
 bool tcppunch_session_wins_for_peer(struct node_t *peer, uint64_t sid_a, uint64_t sid_b);
+bool dump_punch_status(struct connection_t *c);
 
 #endif

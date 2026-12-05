@@ -1720,6 +1720,7 @@ const var_t variables[] = {
 	{"PingInterval", VAR_SERVER | VAR_SAFE},
 	{"PingTimeout", VAR_SERVER | VAR_SAFE},
 	{"TCPHolePunch", VAR_SERVER | VAR_SAFE},
+	{"PreferTCP", VAR_SERVER | VAR_HOST | VAR_SAFE},
 	{"PunchTimeout", VAR_SERVER | VAR_SAFE},
 	{"PunchRetryInterval", VAR_SERVER | VAR_SAFE},
 	{"PunchConnectTimeout", VAR_SERVER | VAR_SAFE},

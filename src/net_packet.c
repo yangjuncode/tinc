@@ -41,6 +41,7 @@
 #include "conf.h"
 #include "connection.h"
 #include "datachannel.h"
+#include "tcppunch.h"
 #include "compression.h"
 #include "crypto.h"
 #include "digest.h"
@@ -131,6 +132,15 @@ bool localdiscovery = true;
 bool udp_discovery = true;
 int udp_discovery_keepalive_interval = 10;
 int udp_discovery_interval = 2;
+bool prefer_tcp_global = false;
+
+bool prefer_tcp(const node_t *n) {
+	if(n && n->prefer_tcp >= 0) {
+		return n->prefer_tcp == 1;
+	}
+
+	return prefer_tcp_global;
+}
 int udp_discovery_timeout = 30;
 
 #define MAX_SEQNO 1073741824
@@ -244,6 +254,7 @@ static void udp_probe_h(node_t *n, vpn_packet_t *packet, length_t len) {
 	   packet used. */
 	if(!n->status.udp_confirmed) {
 		n->status.udp_confirmed = true;
+		n->udp_unconfirmed_since = 0;
 
 		if(!n->address_cache) {
 			n->address_cache = open_address_cache(n);
@@ -783,7 +794,7 @@ static void send_sptps_packet(node_t *n, vpn_packet_t *origpkt) {
 	   don't bother with SPTPS and just use a "plaintext" PACKET message.
 	   We don't really care about end-to-end security since we're not
 	   sending the message through any intermediate nodes. */
-	if(n->connection && origpkt->len > n->minmtu && !datachannel_has_active_path(n)) {
+	if(n->connection && origpkt->len > n->minmtu && !prefer_tcp(n) && !datachannel_has_active_path(n)) {
 		send_tcppacket(n->connection, origpkt);
 	} else {
 		sptps_send_record(&n->sptps, type, DATA(origpkt) + offset, origpkt->len - offset);
@@ -1039,8 +1050,9 @@ bool send_sptps_data(node_t *to, node_t *from, int type, const void *data, size_
 	bool relay_supported = (relay->options >> 24) >= 4;
 	bool tcponly = (myself->options | relay->options) & OPTION_TCPONLY;
 
-	/* 活跃 TDC1 数据通道建立后立即承载业务数据；握手仍走 meta 控制路径。 */
-	if(type != SPTPS_HANDSHAKE && type != PKT_PROBE && datachannel_send_datagram(to, from, data, len)) {
+	/* 活跃 TDC1 数据通道建立后立即承载业务数据；握手仍走 meta 控制路径。
+	   PreferTCP 时 UDP 探测也无意义，一并优先走 TDC1。 */
+	if(type != SPTPS_HANDSHAKE && (type != PKT_PROBE || prefer_tcp(to)) && datachannel_send_datagram(to, from, data, len)) {
 		logger(DEBUG_TRAFFIC, LOG_INFO, "Sending packet from %s (%s) to %s (%s) via TDC1", from->name, from->hostname, to->name, to->hostname);
 		return true;
 	}
@@ -1321,6 +1333,11 @@ static void try_udp(node_t *n) {
 		gettimeofday(&now, NULL);
 		n->udp_ping_sent = now; // a probe in flight
 		n->status.ping_sent = true;
+
+		if(!n->status.udp_confirmed && !n->udp_unconfirmed_since) {
+			n->udp_unconfirmed_since = now.tv_sec;
+		}
+
 		send_udp_probe_packet(n, MIN_PROBE_SIZE);
 
 		if(localdiscovery && !n->status.udp_confirmed && n->prevedge) {
@@ -1588,6 +1605,17 @@ static void try_tx_sptps(node_t *n, bool mtu) {
 
 	if(mtu) {
 		try_mtu(n);
+	}
+
+	/* TCPHolePunch = yes：有流量且 PreferTCP 或 UDP 长时间不通时发起打洞。
+	   打洞期间已就绪的 Trunk 数据通道立即兜底，无需等待打洞结果。 */
+	if(n->status.validkey && !datachannel_has_active_direct(n) && tcppunch_enabled()) {
+		bool udp_broken = !n->status.udp_confirmed && n->udp_unconfirmed_since
+		                  && now.tv_sec - n->udp_unconfirmed_since >= 3 * udp_discovery_interval;
+
+		if(prefer_tcp(n) || udp_broken) {
+			tcppunch_try_peer(n);
+		}
 	}
 
 	/* If we don't have UDP connectivity (yet), we need to use a dynamic relay (nexthop)

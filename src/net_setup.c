@@ -214,6 +214,14 @@ void load_all_nodes(void) {
 		}
 
 		datachannel_update_node_config(n, &config);
+
+		n->prefer_tcp = -1;
+		bool prefer_tcp_value = false;
+
+		if(get_config_bool(lookup_config(&config, "PreferTCP"), &prefer_tcp_value)) {
+			n->prefer_tcp = prefer_tcp_value ? 1 : 0;
+		}
+
 		splay_empty_tree(&config);
 	}
 
@@ -397,6 +405,8 @@ bool setup_myself_reloadable(void) {
 
 	get_config_bool(lookup_config(&config_tree, "UDPDiscovery"), &udp_discovery);
 	get_config_int(lookup_config(&config_tree, "UDPDiscoveryKeepaliveInterval"), &udp_discovery_keepalive_interval);
+
+	get_config_bool(lookup_config(&config_tree, "PreferTCP"), &prefer_tcp_global);
 	get_config_int(lookup_config(&config_tree, "UDPDiscoveryInterval"), &udp_discovery_interval);
 	get_config_int(lookup_config(&config_tree, "UDPDiscoveryTimeout"), &udp_discovery_timeout);
 

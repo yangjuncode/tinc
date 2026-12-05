@@ -55,6 +55,8 @@ typedef struct node_t {
 	uint32_t options;                       /* options turned on for this node */
 	uint32_t cap_confirmed_mask;            /* independently confirmed extension capabilities */
 	int datachannel_mode;                   /* per-node DataChannel override, -1 means use global */
+	int prefer_tcp;                         /* per-node PreferTCP override, -1 means use global */
+	time_t udp_unconfirmed_since;           /* first UDP probe time while unconfirmed, 0 when confirmed/never */
 	bool datachannel_via;                   /* true if this node is an allowed DataChannelVia relay */
 	timeout_t datachannel_retry;            /* data channel reconnect timer */
 	int datachannel_retry_role;             /* role to retry, -1 when absent */

@@ -235,6 +235,73 @@ static int info_node(int fd, const char *item) {
 		       dc_role, dc_stream, dc_rx_bytes, dc_tx_bytes, dc_queued, dc_tx_drops, dc_rx_drops);
 	}
 
+	// List TCP punch sessions and observed mappings for this node.
+	sendline(fd, "%d %d", CONTROL, REQ_DUMP_PUNCH);
+	bool first_punch = true;
+	bool first_mapping = true;
+
+	while(recvline(fd, line, sizeof(line))) {
+		char kind[16], peer[4096];
+		int n = sscanf(line, "%d %d %15s %4095s", &code, &req, kind, peer);
+
+		if(n < 3) {
+			break;
+		}
+
+		if(n < 4) {
+			fprintf(stderr, "Unable to parse punch dump from tincd.\n");
+			return 1;
+		}
+
+		if(!strcmp(kind, "SESSION") && !strcmp(peer, item)) {
+			char state[32], initiator[4096];
+			unsigned long long sid = 0;
+			unsigned int failures = 0;
+			long backoff_until = 0;
+
+			if(sscanf(line, "%*d %*d %*s %*s %31s %llx %u %4095s %ld", state, &sid, &failures, initiator, &backoff_until) == 5) {
+				if(first_punch) {
+					printf("TCP punch:    ");
+					first_punch = false;
+				} else {
+					printf("              ");
+				}
+
+				printf("%s initiator %s sid %llx failures %u", state, initiator, sid, failures);
+
+				if(backoff_until > time(NULL)) {
+					printf(" backoff %lds", backoff_until - time(NULL));
+				}
+
+				printf("\n");
+			}
+		} else if(!strcmp(kind, "MAPPING") && !strcmp(peer, item)) {
+			int family = 0, port = 0, hint = 0;
+			char ip[64];
+
+			if(sscanf(line, "%*d %*d %*s %*s %d %63s %d %d", &family, ip, &port, &hint) == 4) {
+				if(first_mapping) {
+					printf("TCP mapping:  ");
+					first_mapping = false;
+				} else {
+					printf("              ");
+				}
+
+				const char *nat = "unknown";
+
+				if(hint == 1) {
+					nat = "direct-public";
+				} else if(hint == 2) {
+					nat = "endpoint-independent";
+				} else if(hint == 3) {
+					nat = "symmetric-likely";
+				}
+
+				printf("v%d %s port %d NAT hint %s\n", family, ip, port, nat);
+			}
+		}
+	}
+
 	// List edges
 	printf("Edges:       ");
 	sendline(fd, "%d %d %s", CONTROL, REQ_DUMP_EDGES, item);

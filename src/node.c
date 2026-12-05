@@ -85,6 +85,7 @@ node_t *new_node(const char *name) {
 	n->maxmtu = MTU;
 	n->udp_ping_rtt = -1;
 	n->datachannel_mode = -1;
+	n->prefer_tcp = -1;
 	n->datachannel_retry_role = -1;
 	n->name = xstrdup(name);
 
