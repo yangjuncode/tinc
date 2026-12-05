@@ -113,6 +113,14 @@ typedef struct mp_node_state_t {
 	uint64_t last_data_tx_us;       /* 活跃判定：近 2s 有数据发送 */
 	mp_reorder_observer_t reorder;  /* 入向重排观测（本节点接收自该 peer 的方向） */
 
+	/* §6.4 逐包调度状态（实验 adaptive/redundant）。 */
+	struct {
+		uint8_t path[256];          /* flow 桶 -> path_id */
+		uint64_t last_us[256];      /* 桶最近使用时间（flowlet 间隔判定） */
+		uint64_t udp_cooldown_until_us; /* UDP->TCP 切换后 500ms 内不溢回 UDP */
+		bool initialized;
+	} sched;
+
 	/* §6.4 对端反馈（发送侧门控输入）：最近一次有效 REORDER verdict。 */
 	uint8_t peer_verdict;           /* PATHCTL_REORDER_* */
 	uint64_t peer_verdict_us;       /* 接收单调时间；超过 3 报告周期为过期 */
@@ -162,6 +170,15 @@ extern int mp_arrival_path_id;
 
 /* TDC1 通道（重）建立时调用：对应到达通道更换 rx_epoch 并从零计数（§6.2）。 */
 void mp_rx_channel_reset(struct node_t *peer, uint8_t path_id);
+
+/* §6.4 明文包分类：flow_hash 与关键小包判定。
+   支持无壳 IP 与以太网封装（switch 模式）；不可解析时按内容哈希退化为单流。 */
+void mp_classify_packet(const void *data, size_t len, uint32_t *flow_hash, bool *is_critical);
+
+/* §6.4 实验逐包调度：mode=adaptive/redundant 且放行门槛满足时返回路径 id
+   （0=UDP direct，2..9=TDC1 stream）。-1=回退单路径现有逻辑；-2=全路径满尾丢弃。
+   redundant 模式下关键小包需双发时 second_path 返回第二路径（无则 -1）。 */
+int mp_select_path(struct node_t *to, uint32_t flow_hash, bool is_critical, size_t frame_len, int *second_path);
 
 /* §6.4 实验跨路径放行门槛：对端反馈新鲜（<=1.5s）且 verdict==OK 才返回 true。
    反馈缺失/过期/UNKNOWN/REQUIRE_SINGLE 一律退回单路径（必要条件，非充分）。 */

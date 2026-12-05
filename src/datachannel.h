@@ -64,6 +64,8 @@ extern void datachannel_periodic(void);
 extern void datachannel_peer_connected(node_t *node);
 extern void datachannel_peer_disconnected(node_t *node);
 extern bool datachannel_has_active_path(node_t *to);
+extern uint64_t datachannel_probe_floor_value(void);
+extern size_t datachannel_stream_queued(struct node_t *peer, unsigned int stream_idx);
 extern unsigned int datachannel_active_stream_mask(struct node_t *peer);
 extern bool datachannel_send_datagram_stream(struct node_t *to, struct node_t *from, const void *data, size_t len, unsigned int stream_idx);
 extern bool datachannel_send_datagram(node_t *to, node_t *from, const void *data, size_t len);

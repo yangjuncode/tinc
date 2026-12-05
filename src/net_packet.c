@@ -487,6 +487,8 @@ static bool try_mac(node_t *n, const vpn_packet_t *inpkt) {
 #endif
 }
 
+static bool sptps_datagram_core(node_t *from, const uint8_t *data, size_t len);
+
 static bool receive_udppacket(node_t *n, vpn_packet_t *inpkt) {
 	if(n->status.sptps) {
 		if(!n->sptps.state) {
@@ -501,23 +503,10 @@ static bool receive_udppacket(node_t *n, vpn_packet_t *inpkt) {
 		}
 
 		n->status.udppacket = true;
-		bool result = sptps_receive_data(&n->sptps, DATA(inpkt), inpkt->len);
+		bool result = sptps_datagram_core(n, DATA(inpkt), inpkt->len);
 		n->status.udppacket = false;
 
-		if(!result) {
-			/* Uh-oh. It might be that the tunnel is stuck in some corrupted state,
-			   so let's restart SPTPS in case that helps. But don't do that too often
-			   to prevent storms, and because that would make life a little too easy
-			   for external attackers trying to DoS us. */
-			if(n->last_req_key < now.tv_sec - 10) {
-				logger(DEBUG_PROTOCOL, LOG_ERR, "Failed to decode raw TCP packet from %s (%s), restarting SPTPS", n->name, n->hostname);
-				send_req_key(n);
-			}
-
-			return false;
-		}
-
-		return true;
+		return result;
 	}
 
 #ifdef DISABLE_LEGACY
@@ -679,6 +668,42 @@ void receive_tcppacket(connection_t *c, const char *buffer, size_t len) {
 	receive_packet(c->node, &outpkt);
 }
 
+/* 测量感知的 SPTPS 数据报解码核心（§6.1/§6.4）：重复包静默丢弃、replay-window
+   拒绝计入重排观测、认证新记录更新观测器。UDP 直收与隧道承载（meta/DC）共用，
+   否则 UDP 路径的重排观测与重复统计永远缺失。返回是否成功消费。 */
+static bool sptps_datagram_core(node_t *from, const uint8_t *data, size_t len) {
+	sptps_recv_info_t rinfo;
+	size_t consumed = sptps_receive_data_ex(&from->sptps, data, len, &rinfo);
+
+	if(rinfo.result == SPTPS_RECV_DUP) {
+		/* 认证通过但窗口内重复（设计 §6.1）：静默丢弃，不触发 rekey。 */
+		logger(DEBUG_TRAFFIC, LOG_DEBUG, "Duplicate SPTPS datagram from %s seqno %u, silently dropped", from->name, rinfo.seqno);
+		mp_rx_count(from, false, true, 0);
+		return true;
+	}
+
+	if(!consumed) {
+		/* §6.4：replay-window 拒绝事件计入重排观测（10s 内判 REQUIRE_SINGLE）。 */
+		if(rinfo.reason == SPTPS_RECV_REASON_REPLAY_WINDOW) {
+			mp_reorder_observe(from, 0, true);
+		}
+
+		if(from->last_req_key < now.tv_sec - 10) {
+			logger(DEBUG_PROTOCOL, LOG_ERR, "Failed to decode SPTPS datagram from %s (%s), restarting SPTPS", from->name, from->hostname);
+			send_req_key(from);
+		}
+
+		return false;
+	}
+
+	/* §6.4：认证通过且非重复的记录（业务与控制共享序号空间）更新重排观测。 */
+	if(rinfo.result == SPTPS_RECV_OK && rinfo.seqno_valid) {
+		mp_reorder_observe(from, rinfo.seqno, false);
+	}
+
+	return true;
+}
+
 void receive_sptps_datagram(node_t *from, node_t *to, const uint8_t *data, size_t len) {
 	if(!from || !to || !data) {
 		return;
@@ -693,36 +718,9 @@ void receive_sptps_datagram(node_t *from, node_t *to, const uint8_t *data, size_
 		return;
 	}
 
-	sptps_recv_info_t rinfo;
-	size_t consumed = sptps_receive_data_ex(&from->sptps, data, len, &rinfo);
-
-	if(rinfo.result == SPTPS_RECV_DUP) {
-		/* 认证通过但窗口内重复（设计 §6.1）：静默丢弃，不触发 rekey。 */
-		logger(DEBUG_TRAFFIC, LOG_DEBUG, "Duplicate SPTPS datagram from %s seqno %u, silently dropped", from->name, rinfo.seqno);
-		mp_rx_count(from, false, true, 0);
-		return;
+	if(sptps_datagram_core(from, data, len)) {
+		send_mtu_info(myself, from, MTU);
 	}
-
-	if(!consumed) {
-		/* §6.4：replay-window 拒绝事件计入重排观测（10s 内判 REQUIRE_SINGLE）。 */
-		if(rinfo.reason == SPTPS_RECV_REASON_REPLAY_WINDOW) {
-			mp_reorder_observe(from, 0, true);
-		}
-
-		if(from->last_req_key < now.tv_sec - 10) {
-			logger(DEBUG_PROTOCOL, LOG_ERR, "Failed to decode SPTPS datagram from %s (%s), restarting SPTPS", from->name, from->hostname);
-			send_req_key(from);
-		}
-
-		return;
-	}
-
-	/* §6.4：认证通过且非重复的记录（业务与控制共享序号空间）更新重排观测。 */
-	if(rinfo.result == SPTPS_RECV_OK && rinfo.seqno_valid) {
-		mp_reorder_observe(from, rinfo.seqno, false);
-	}
-
-	send_mtu_info(myself, from, MTU);
 }
 
 bool receive_tcppacket_sptps(connection_t *c, const char *data, size_t len) {
@@ -774,8 +772,11 @@ bool receive_tcppacket_sptps(connection_t *c, const char *data, size_t len) {
 		return true;
 	}
 
-	/* The packet is for us */
+	/* The packet is for us：meta TCP 承载，到达路径归因为 meta（§6.2 路径身份），
+	   避免污染 UDP direct 通道的 rx 测量。 */
+	mp_arrival_path_id = MP_PATH_META;
 	receive_sptps_datagram(from, to, (const uint8_t *)data, len);
+	mp_arrival_path_id = MP_PATH_UDP_DIRECT;
 	return true;
 }
 
@@ -823,6 +824,18 @@ static void send_sptps_packet(node_t *n, vpn_packet_t *origpkt) {
 	   sending the message through any intermediate nodes. */
 	if(n->connection && origpkt->len > n->minmtu && !prefer_tcp(n) && !datachannel_has_active_path(n)) {
 		send_tcppacket(n->connection, origpkt);
+	} else if(type != PKT_PROBE && !send_ctx_active) {
+		/* §6.4：业务数据发送前做明文分类，flow_hash/is_critical 经作用域 ctx
+		   传入 send_sptps_data 供实验调度使用；非实验模式下开销可忽略。 */
+		send_ctx_t sctx = {
+			.mode = SEND_MODE_NORMAL,
+		};
+		mp_classify_packet(DATA(origpkt) + offset, origpkt->len - offset, &sctx.flow_hash, &sctx.is_critical);
+		active_send_ctx = sctx;
+		send_ctx_active = true;
+		sptps_send_record(&n->sptps, type, DATA(origpkt) + offset, origpkt->len - offset);
+		send_ctx_active = false;
+		memset(&active_send_ctx, 0, sizeof(active_send_ctx));
 	} else {
 		sptps_send_record(&n->sptps, type, DATA(origpkt) + offset, origpkt->len - offset);
 	}
@@ -1071,6 +1084,14 @@ bool send_sptps_data(node_t *to, node_t *from, int type, const void *data, size_
 		return send_forced_meta_ctrl(to, from, data, len);
 	}
 
+	/* P3：节点级数据活动时间戳。须在任何路径决策之前记录——数据可能经
+	   TDC1 dc-first 分支提前返回，若只在 UDP 发送前记录则测量陷入循环依赖
+	   （无活跃标记→空闲探测率→样本不足→loss 无效→无法调度）。控制面
+	   （PKT_CTRL 周期报告）不计入，否则空闲探测永不降速。 */
+	if(type != PKT_PROBE && type != SPTPS_HANDSHAKE && type != PKT_CTRL) {
+		mp_note_data_tx(to);
+	}
+
 	size_t origlen = len - SPTPS_DATAGRAM_OVERHEAD;
 	node_t *relay = (to->via != myself && (type == PKT_PROBE || origlen <= to->via->minmtu)) ? to->via : to->nexthop;
 	bool direct = from == myself && to == relay;
@@ -1090,17 +1111,51 @@ bool send_sptps_data(node_t *to, node_t *from, int type, const void *data, size_
 	bool pin_udp = send_ctx_active && (active_send_ctx.mode == SEND_MODE_PIN_PATH || active_send_ctx.mode == SEND_MODE_REPLY_PATH)
 	               && active_send_ctx.pinned_path_id == MP_PATH_UDP_DIRECT;
 
+	/* §6.4 实验逐包调度：仅业务数据、且 mode=adaptive/redundant 且放行门槛满足时生效。 */
+	bool sched_udp = false;
+
+	if(send_ctx_active && type != PKT_PROBE && type != SPTPS_HANDSHAKE && type != PKT_CTRL) {
+		int second = -1;
+		int sp = mp_select_path(to, active_send_ctx.flow_hash, active_send_ctx.is_critical, len, &second);
+
+		if(sp == -2) {
+			logger(DEBUG_TRAFFIC, LOG_INFO, "Multipath tail-drop packet to %s (%s): all paths full", to->name, to->hostname);
+			return true;
+		}
+
+		if(sp >= MP_PATH_TDC1_BASE && sp < MP_PATH_TDC1_BASE + 8) {
+			bool sent = datachannel_send_datagram_stream(to, from, data, len, (unsigned int)(sp - MP_PATH_TDC1_BASE));
+
+			/* redundant 复制：密文级 bit-for-bit 同序号副本（§6.4）。 */
+			if(second >= MP_PATH_TDC1_BASE && second < MP_PATH_TDC1_BASE + 8) {
+				datachannel_send_datagram_stream(to, from, data, len, (unsigned int)(second - MP_PATH_TDC1_BASE));
+			}
+
+			if(second == MP_PATH_UDP_DIRECT) {
+				sched_udp = true;   /* 第二副本落 UDP：继续走下方 UDP 发送 */
+			} else {
+				return sent;
+			}
+		} else if(sp == MP_PATH_UDP_DIRECT) {
+			if(second >= MP_PATH_TDC1_BASE && second < MP_PATH_TDC1_BASE + 8) {
+				datachannel_send_datagram_stream(to, from, data, len, (unsigned int)(second - MP_PATH_TDC1_BASE));
+			}
+
+			sched_udp = true;
+		}
+	}
+
 	/* 活跃 TDC1 数据通道建立后立即承载业务数据；握手仍走 meta 控制路径。
 	   PreferTCP 时 UDP 探测也无意义，一并优先走 TDC1。
 	   MultipathMode = udp 时强制只走 UDP 直路径，不使用数据通道。 */
-	if(!pin_udp && multipath_mode_effective(to) != MP_MODE_UDP && type != SPTPS_HANDSHAKE && (type != PKT_PROBE || prefer_tcp(to)) && datachannel_send_datagram(to, from, data, len)) {
+	if(!pin_udp && !sched_udp && multipath_mode_effective(to) != MP_MODE_UDP && type != SPTPS_HANDSHAKE && (type != PKT_PROBE || prefer_tcp(to)) && datachannel_send_datagram(to, from, data, len)) {
 		logger(DEBUG_TRAFFIC, LOG_INFO, "Sending packet from %s (%s) to %s (%s) via TDC1", from->name, from->hostname, to->name, to->hostname);
 		return true;
 	}
 
 	/* Send it via TCP if it is a handshake packet, TCPOnly is in use, this is a relay packet that the other node cannot understand, or this packet is larger than the MTU. */
 
-	if(type == SPTPS_HANDSHAKE || tcponly || (!direct && !relay_supported) || (type != PKT_PROBE && origlen > relay->minmtu)) {
+	if(!pin_udp && (type == SPTPS_HANDSHAKE || tcponly || (!direct && !relay_supported) || (type != PKT_PROBE && origlen > relay->minmtu))) {
 		if(type != SPTPS_HANDSHAKE && (to->nexthop->connection->options >> 24) >= 7) {
 			const size_t buflen = len + sizeof(to->id) + sizeof(from->id);
 			uint8_t *buf = alloca(buflen);
@@ -1126,10 +1181,6 @@ bool send_sptps_data(node_t *to, node_t *from, int type, const void *data, size_
 		} else {
 			return send_request(to->nexthop->connection, "%d %s %s %d %s", REQ_KEY, from->name, to->name, SPTPS_PACKET, buf);
 		}
-	}
-
-	if(type != PKT_PROBE && type != SPTPS_HANDSHAKE) {
-		mp_note_data_tx(to);
 	}
 
 	/* §6.3 UDP AIMD 令牌桶：数据报准入失败则尾丢弃。探测/握手/控制豁免，

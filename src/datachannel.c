@@ -1863,6 +1863,26 @@ bool datachannel_has_active_path(node_t *to) {
 	return dc_find_path(to) != NULL;
 }
 
+/* P3 调度：TCPProbeFloor 配置值（multipath 权重计算用）。 */
+uint64_t datachannel_probe_floor_value(void) {
+	return datachannel_probe_floor;
+}
+
+/* P3 调度：查询指定 direct 流的应用层排队字节；流不存在/非活跃返回 SIZE_MAX。 */
+size_t datachannel_stream_queued(node_t *peer, unsigned int stream_idx) {
+	if(!peer || stream_idx > 7) {
+		return SIZE_MAX;
+	}
+
+	datachannel_t *dc = dc_find(peer, DC_ROLE_DIRECT, stream_idx, true);
+
+	if(!dc || dc->close_pending || dc->write_error) {
+		return SIZE_MAX;
+	}
+
+	return dc->outbuf.len - dc->outbuf.offset;
+}
+
 /* P3 测量 adapter：peer 方向活跃 direct 流位掩码（bit i = stream i）。 */
 unsigned int datachannel_active_stream_mask(node_t *peer) {
 	unsigned int mask = 0;

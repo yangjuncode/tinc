@@ -1776,6 +1776,7 @@ const var_t variables[] = {
 	{"Multipath", VAR_SERVER | VAR_SAFE},
 	{"MultipathMode", VAR_SERVER | VAR_HOST | VAR_SAFE},
 	{"MultipathRedundant", VAR_SERVER | VAR_SAFE},
+	{"SwitchCooldown", VAR_SERVER | VAR_SAFE},
 	{"UDPInfoInterval", VAR_SERVER | VAR_SAFE},
 	{"UDPRcvBuf", VAR_SERVER},
 	{"UDPSndBuf", VAR_SERVER},

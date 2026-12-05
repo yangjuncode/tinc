@@ -26,6 +26,7 @@
 extern unsigned replaywin; /* net_packet.c：重放窗口（字节数），rx_window = replaywin*8 */
 
 static mp_node_state_t *mp_state_ensure(node_t *n);
+static bool mp_udp_has_room(mp_path_state_t *p);
 static uint16_t mp_next_epoch(void);
 
 bool multipath_enabled = true;
@@ -78,6 +79,7 @@ int udp_loss_high = 5;
 int udp_loss_low = 1;
 int udp_min_rate = 16384;
 static int multipath_mode_global = MP_MODE_SINGLE;
+static bool multipath_redundant_small = false;   /* MultipathRedundant=small：关键小包冗余双发 */
 
 uint64_t mp_now_us(void) {
 	struct timespec ts;
@@ -171,7 +173,9 @@ void mp_rx_count(node_t *from, bool is_probe, bool is_dup, size_t bytes) {
 	mp_rx_channel_t *ch = mp_rx_by_id(st, (uint8_t)mp_arrival_path_id);
 
 	if(!ch) {
-		ch = &st->rx_udp;
+		/* 未测量路径（meta/relay 等原型未覆盖）不得回退计入 UDP——
+		   否则会污染 rx_probe/rx_unique 造成 loss 假阴性。 */
+		return;
 	}
 
 	if(is_dup) {
@@ -318,6 +322,400 @@ void mp_handle_pong(node_t *from, uint8_t path_id, uint16_t seq, uint64_t echo_t
 }
 
 
+
+
+/* ---- §6.4 明文包分类 ---- */
+
+/* 简易流哈希（FNV-1a 变种）。 */
+static uint32_t mp_hash_bytes(uint32_t h, const uint8_t *d, size_t len) {
+	for(size_t i = 0; i < len; i++) {
+		h = (h ^ d[i]) * 16777619u;
+	}
+
+	return h;
+}
+
+void mp_classify_packet(const void *vdata, size_t len, uint32_t *flow_hash, bool *is_critical) {
+	const uint8_t *data = vdata;
+	*flow_hash = 2166136261u;
+	*is_critical = false;
+
+	if(!data || !len) {
+		return;
+	}
+
+	/* 以太网封装检测（switch 模式）：ethertype 0x0800=IPv4 / 0x86DD=IPv6。 */
+	size_t off = 0;
+
+	if(len >= 14 && ((data[12] == 0x08 && data[13] == 0x00) || (data[12] == 0x86 && data[13] == 0xdd))) {
+		off = 14;
+	}
+
+	if(len - off < 1) {
+		*flow_hash = mp_hash_bytes(*flow_hash, data, len < 64 ? len : 64);
+		return;
+	}
+
+	uint8_t version = data[off] >> 4;
+	uint8_t proto = 0;
+	const uint8_t *src = NULL, *dst = NULL;
+	size_t addrlen = 0;
+	size_t l4off = 0;
+
+	if(version == 4 && len - off >= 20) {
+		proto = data[off + 9];
+		size_t ihl = (data[off] & 0x0f) * 4;
+
+		if(ihl < 20 || len - off < ihl) {
+			*flow_hash = mp_hash_bytes(*flow_hash, data, len < 64 ? len : 64);
+			return;
+		}
+
+		src = data + off + 12;
+		dst = data + off + 16;
+		addrlen = 4;
+		l4off = off + ihl;
+	} else if(version == 6 && len - off >= 40) {
+		proto = data[off + 6];
+		src = data + off + 8;
+		dst = data + off + 24;
+		addrlen = 16;
+		l4off = off + 40;   /* 不解析扩展头：原型近似 */
+	} else {
+		*flow_hash = mp_hash_bytes(*flow_hash, data, len < 64 ? len : 64);
+		return;
+	}
+
+	/* 流哈希：src+dst+proto（+端口可得则并入）。 */
+	uint32_t h = mp_hash_bytes(*flow_hash, src, addrlen);
+	h = mp_hash_bytes(h, dst, addrlen);
+	h = mp_hash_bytes(h, &proto, 1);
+
+	uint16_t sport = 0, dport = 0;
+	bool have_ports = false;
+
+	if((proto == 6 || proto == 17) && len - l4off >= 4) {
+		sport = ((uint16_t)data[l4off] << 8) | data[l4off + 1];
+		dport = ((uint16_t)data[l4off + 2] << 8) | data[l4off + 3];
+		have_ports = true;
+		h = mp_hash_bytes(h, data + l4off, 4);
+	}
+
+	*flow_hash = h;
+
+	/* 关键小包判定（§6.4）：明文 <=128B、ICMP(1/58)、DNS(53)、TCP 纯 ACK/SYN/FIN/RST。 */
+	size_t l4len = len - l4off;
+
+	if(len <= 128) {
+		*is_critical = true;
+		return;
+	}
+
+	if(proto == 1 || proto == 58) {
+		*is_critical = true;
+		return;
+	}
+
+	if(have_ports && (sport == 53 || dport == 53)) {
+		*is_critical = true;
+		return;
+	}
+
+	if(proto == 6 && l4len >= 20) {
+		uint8_t flags = data[l4off + 13];
+		uint8_t dataoff = data[l4off + 12] >> 4;
+		size_t tcp_payload = l4len - dataoff * 4;
+
+		if((flags & 0x07) || tcp_payload == 0) {   /* SYN/FIN/RST 或无载荷纯 ACK */
+			*is_critical = true;
+		}
+	}
+}
+
+/* ---- §6.4 权重逐包调度 ---- */
+
+#define MP_FLOWLET_MIN_US 20000     /* flowlet 间隔下限 20ms */
+static uint64_t mp_switch_cooldown_us = 500000;   /* SwitchCooldown(ms)，UDP 切 TCP 后不溢回窗口 */
+
+/* 路径候选快照。 */
+typedef struct mp_candidate_t {
+	uint8_t path_id;
+	double weight;
+	uint64_t srtt_us;
+	bool loss_valid;
+	double loss;
+	bool degraded;
+	bool has_room;
+	uint64_t capacity;
+} mp_candidate_t;
+
+/* 收集 UDP direct 候选。rate_limit==0（未激活）视为大容量——
+   无约束且低丢包的 UDP 优先，与保守单路径语义一致。 */
+static void mp_collect_udp(mp_node_state_t *st, mp_candidate_t *c) {
+	mp_path_state_t *p = &st->udp;
+	memset(c, 0, sizeof(*c));
+	c->path_id = MP_PATH_UDP_DIRECT;
+	c->srtt_us = p->srtt_us;
+	c->loss_valid = p->loss_4s_valid;
+	c->loss = p->loss_4s;
+	c->degraded = p->degraded;
+	c->capacity = p->rate_limit ? p->rate_limit : (1u << 30);
+	c->has_room = mp_udp_has_room(p);
+}
+
+static void mp_collect_tdc1(mp_node_state_t *st, int idx, node_t *to, mp_candidate_t *c) {
+	mp_path_state_t *p = &st->tdc1[idx];
+	memset(c, 0, sizeof(*c));
+	c->path_id = MP_PATH_TDC1_BASE + idx;
+	c->srtt_us = p->srtt_us;
+	c->loss_valid = p->loss_4s_valid;
+	c->loss = p->loss_4s;
+
+	/* C = max(delivered_rate, TCPProbeFloor=128K)。tx_rate 本地不可得（在 dc 内），
+	   用测量侧 delivered_rate 近似；无样本时 floor 兜底。 */
+	extern uint64_t datachannel_probe_floor_value(void);
+	uint64_t floor_rate = datachannel_probe_floor_value();
+	c->capacity = p->delivered_rate > floor_rate ? p->delivered_rate : floor_rate;
+
+	size_t queued = datachannel_stream_queued(to, (unsigned int)idx);
+	c->has_room = queued != SIZE_MAX && queued < 256 * 1024 / 2;
+}
+
+/* §6.4 逐包调度主逻辑。 */
+int mp_select_path(node_t *to, uint32_t flow_hash, bool is_critical, size_t frame_len, int *second_path) {
+	(void)frame_len;
+
+	if(second_path) {
+		*second_path = -1;
+	}
+
+	if(!multipath_enabled || !to) {
+		return -1;
+	}
+
+	multipath_mode_t mode = multipath_mode_effective(to);
+
+	if(mode != MP_MODE_ADAPTIVE && mode != MP_MODE_REDUNDANT) {
+		return -1;
+	}
+
+	/* §6.4 放行门槛：新鲜 OK 反馈是实验跨路径的必要条件。 */
+	if(!mp_reorder_allows_experimental(to)) {
+		return -1;
+	}
+
+	mp_node_state_t *st = mp_state(to);
+
+	if(!st) {
+		return -1;
+	}
+
+	/* 收集候选。 */
+	mp_candidate_t cand[9];
+	unsigned int ncand = 0;
+	mp_collect_udp(st, &cand[ncand++]);
+
+	unsigned int mask = datachannel_active_stream_mask(to);
+
+	for(int i = 0; i < 8 && ncand < 9; i++) {
+		if(mask & (1u << i)) {
+			mp_collect_tdc1(st, i, to, &cand[ncand++]);
+		}
+	}
+
+	if(ncand < 2) {
+		return -1;   /* 单候选无需调度：回退现有逻辑 */
+	}
+
+	/* srtt_min 与权重：w = C(1-loss)^2 / (srtt/srtt_min)；无效 loss 路径仅在
+	   全部无效时按未知参与（不伪造 0 丢包，权重按 1 计但标记）。 */
+	uint64_t srtt_min = UINT64_MAX;
+
+	for(unsigned int i = 0; i < ncand; i++) {
+		if(cand[i].srtt_us < srtt_min) {
+			srtt_min = cand[i].srtt_us;
+		}
+	}
+
+	if(!srtt_min) {
+		srtt_min = 1;
+	}
+
+	/* §6.4 未知丢包语义：不与"已测健康"路径竞争；但当已测路径全部劣化
+	   （或无已测路径）时，未知路径是逃离坏路径的唯一通道——此时按边界丢包
+	   （UDPLossHigh）计权重并乘 0.5 保守罚则，既不伪造 0 丢包也不饿死逃逸。 */
+	bool any_valid_good = false;
+
+	for(unsigned int i = 0; i < ncand; i++) {
+		if(cand[i].loss_valid && cand[i].loss <= udp_loss_high / 100.0) {
+			any_valid_good = true;
+			break;
+		}
+	}
+
+	for(unsigned int i = 0; i < ncand; i++) {
+		double loss_eff;
+		double unknown_penalty = 1.0;
+
+		if(cand[i].loss_valid) {
+			loss_eff = cand[i].loss;
+		} else if(any_valid_good) {
+			cand[i].weight = 0;   /* 已测健康路径存在：未知路径不参与竞争 */
+			continue;
+		} else {
+			loss_eff = udp_loss_high / 100.0;   /* 边界丢包：不伪造 0 */
+			unknown_penalty = 0.5;
+		}
+
+		double reliability = (1.0 - loss_eff) * (1.0 - loss_eff);
+		double rtt_ratio = (double)cand[i].srtt_us / (double)srtt_min;
+
+		if(rtt_ratio < 1.0) {
+			rtt_ratio = 1.0;
+		}
+
+		cand[i].weight = cand[i].capacity * reliability / rtt_ratio * unknown_penalty;
+
+		if(cand[i].degraded) {
+			cand[i].weight *= 0.05;
+		}
+	}
+
+	uint64_t now = mp_now_us();
+
+	if(is_critical) {
+		/* 关键小包三级回退（§6.4 意图：逃离已测坏路径是 adaptive 的核心场景）：
+		   1) loss 有效且低于阈值：RTT 最低者；
+		   2) loss 未知但路径存活：RTT 最低者（不假定 0 丢包，仅作逃逸通道）；
+		   3) 任意有余量路径：RTT 最低者。 */
+		int best = -1;
+
+		for(int pass = 0; pass < 3 && best < 0; pass++) {
+			for(unsigned int i = 0; i < ncand; i++) {
+				if(!cand[i].has_room) {
+					continue;
+				}
+
+				if(pass == 0 && (!cand[i].loss_valid || cand[i].loss > udp_loss_high / 100.0)) {
+					continue;
+				}
+
+				if(pass == 1 && cand[i].loss_valid) {
+					continue;
+				}
+
+				if(best < 0 || cand[i].srtt_us < cand[best].srtt_us) {
+					best = (int)i;
+				}
+			}
+		}
+
+		if(best < 0) {
+			return -2;
+		}
+
+		/* redundant small：最佳路径 loss 超阈值时在第二路径复制一份（密文级）。 */
+		if(second_path && mode == MP_MODE_REDUNDANT && multipath_redundant_small
+		                && cand[best].loss_valid && cand[best].loss > udp_loss_high / 100.0) {
+			for(unsigned int i = 0; i < ncand; i++) {
+				if((int)i != best && cand[i].has_room) {
+					*second_path = cand[i].path_id;
+					break;
+				}
+			}
+		}
+
+		return cand[best].path_id;
+	}
+
+	/* 普通包：flowlet 桶调度。 */
+	if(!st->sched.initialized) {
+		memset(&st->sched, 0, sizeof(st->sched));
+		st->sched.initialized = true;
+	}
+
+	unsigned int b = flow_hash % 256;
+	uint8_t cur = st->sched.path[b];
+	uint64_t idle = now - st->sched.last_us[b];
+
+	/* flowlet 间隔 = max(路径 RTT 差, 20ms)：近似用最大 srtt 差。 */
+	uint64_t srtt_max = 0, srtt_min2 = UINT64_MAX;
+
+	for(unsigned int i = 0; i < ncand; i++) {
+		if(cand[i].srtt_us > srtt_max) {
+			srtt_max = cand[i].srtt_us;
+		}
+
+		if(cand[i].srtt_us < srtt_min2) {
+			srtt_min2 = cand[i].srtt_us;
+		}
+	}
+
+	uint64_t flowlet = srtt_max > srtt_min2 ? srtt_max - srtt_min2 : 0;
+
+	if(flowlet < MP_FLOWLET_MIN_US) {
+		flowlet = MP_FLOWLET_MIN_US;
+	}
+
+	/* 当前桶路径有效性检查；空闲超过 flowlet 或路径不可用则重选。 */
+	bool cur_usable = false;
+	int cur_idx = -1;
+
+	for(unsigned int i = 0; i < ncand; i++) {
+		if(cand[i].path_id == cur) {
+			cur_idx = (int)i;
+			cur_usable = cand[i].has_room && cand[i].weight > 0;
+			break;
+		}
+	}
+
+	int chosen = -1;
+
+	if(cur_usable && idle < flowlet) {
+		chosen = cur_idx;
+	} else {
+		/* 按权重在有余量路径中重选（取最大权重）。 */
+		double bestw = 0;
+
+		for(unsigned int i = 0; i < ncand; i++) {
+			if(!cand[i].has_room || cand[i].weight <= 0) {
+				continue;
+			}
+
+			/* 护栏：SwitchCooldown 内不选 UDP（刚从 UDP 溢出到 TCP 的情况）。 */
+			if(cand[i].path_id == MP_PATH_UDP_DIRECT && now < st->sched.udp_cooldown_until_us) {
+				continue;
+			}
+
+			if(cand[i].weight > bestw) {
+				bestw = cand[i].weight;
+				chosen = (int)i;
+			}
+		}
+	}
+
+	if(chosen < 0) {
+		return -2;   /* 全路径满：尾丢弃 */
+	}
+
+	/* 护栏：禁止从 TCP 溢出到 degraded UDP。 */
+	if(cand[chosen].path_id == MP_PATH_UDP_DIRECT && cand[chosen].degraded && cur_idx >= 0
+	                && cand[cur_idx].path_id != MP_PATH_UDP_DIRECT) {
+		if(now < st->sched.udp_cooldown_until_us) {
+			return -2;   /* 短暂尾丢弃，避免单大流逐包乒乓 */
+		}
+	}
+
+	/* 记录 UDP->TCP 切换冷却。 */
+	if(cur_idx >= 0 && cand[cur_idx].path_id == MP_PATH_UDP_DIRECT
+	                && cand[chosen].path_id != MP_PATH_UDP_DIRECT && cur != cand[chosen].path_id) {
+		st->sched.udp_cooldown_until_us = now + mp_switch_cooldown_us;
+	}
+
+	st->sched.path[b] = cand[chosen].path_id;
+	st->sched.last_us[b] = now;
+	return cand[chosen].path_id;
+}
 
 /* ---- §6.4 节点级入向重排观测 ---- */
 
@@ -548,6 +946,29 @@ static void mp_aimd_update(mp_path_state_t *p, uint64_t dt_us) {
 	}
 
 	p->bucket_exhausted_in_period = false;
+}
+
+/* §6.4 调度用非消耗性余量查询：只看当前令牌水平，不消耗。 */
+static bool mp_udp_has_room(mp_path_state_t *p) {
+	if(!p->rate_limit) {
+		return true;
+	}
+
+	uint64_t now = mp_now_us();
+	double tokens = p->bucket_tokens;
+
+	if(p->bucket_last_us) {
+		tokens += p->rate_limit * (now - p->bucket_last_us) / 1e6;
+		double cap = p->rate_limit / 4.0 + 2.0 * MTU;
+
+		if(tokens > cap) {
+			tokens = cap;
+		}
+	} else {
+		tokens = p->rate_limit / 4.0;
+	}
+
+	return tokens >= (double)MTU;   /* 至少容纳一个满 MTU 包才算有余量 */
 }
 
 /* §6.3 令牌桶准入。rate_limit==0（未激活）或测量关闭时总是准入。 */
@@ -793,8 +1214,16 @@ void multipath_periodic(void) {
 			mp_send_ping(n, &st->udp);
 		}
 
-		/* TDC1 流探测：活跃流每路 2/s（设计 §6.2：TCP 路径 2 次/秒）。 */
-		if(now - st->last_probe_tcp_us >= 500000) {
+		/* TDC1 流探测：活跃流每路 2/s（设计 §6.2：TCP 路径 2 次/秒）。
+		   §6.4 canary 约束：实验模式且反馈门槛关闭（缺失/过期/非 OK）时，
+		   off-path 探测降至每路最多 0.2/s（5s 间隔），避免无序跨路径探测
+		   本身制造 replay-window 风险。 */
+		bool experimental = multipath_mode_effective(n) == MP_MODE_ADAPTIVE
+		                    || multipath_mode_effective(n) == MP_MODE_REDUNDANT;
+		bool gate_open = mp_reorder_allows_experimental(n);
+		uint64_t tcp_interval = (experimental && !gate_open) ? 5000000 : 500000;
+
+		if(now - st->last_probe_tcp_us >= tcp_interval) {
 			st->last_probe_tcp_us = now;
 			unsigned int mask = datachannel_active_stream_mask(n);
 
@@ -881,7 +1310,7 @@ static int mp_parse_mode(const char *value) {
 static void mp_warn_experimental(const char *where, int mode) {
 	if(mode == MP_MODE_ADAPTIVE || mode == MP_MODE_REDUNDANT) {
 		logger(DEBUG_ALWAYS, LOG_WARNING,
-		       "MultipathMode %s (%s) is experimental: reorder feedback (PATH_REORDER) is not implemented yet, falling back to single-path behavior",
+		       "MultipathMode %s (%s) is experimental: cross-path scheduling only activates while fresh reorder feedback is OK, otherwise traffic stays single-path",
 		       mode == MP_MODE_ADAPTIVE ? "adaptive" : "redundant", where);
 	}
 }
@@ -889,11 +1318,8 @@ static void mp_warn_experimental(const char *where, int mode) {
 multipath_mode_t multipath_mode_effective(const node_t *node) {
 	int mode = node && node->multipath_mode >= 0 ? node->multipath_mode : multipath_mode_global;
 
-	/* 实验模式在重排反馈门槛实现前按 single 处理（设计 §6.4 安全降级）。 */
-	if(mode == MP_MODE_ADAPTIVE || mode == MP_MODE_REDUNDANT) {
-		return MP_MODE_SINGLE;
-	}
-
+	/* 实验 adaptive/redundant 不再整体降级：逐包调度在 mp_select_path 内按
+	   §6.4 重排反馈门槛决定，反馈缺失/过期/非 OK 时自动退回单路径。 */
 	return (multipath_mode_t)mode;
 }
 
@@ -930,6 +1356,17 @@ void multipath_update_node_config(node_t *node, splay_tree_t *config) {
 
 	if(get_config_int(lookup_config(&config_tree, "UDPMinRate"), &iv) && iv > 0) {
 		udp_min_rate = iv;
+	}
+
+	char *rvalue = NULL;
+
+	if(get_config_string(lookup_config(&config_tree, "MultipathRedundant"), &rvalue)) {
+		multipath_redundant_small = !strcasecmp(rvalue, "small");
+		free(rvalue);
+	}
+
+	if(get_config_int(lookup_config(&config_tree, "SwitchCooldown"), &iv) && iv >= 0) {
+		mp_switch_cooldown_us = (uint64_t)iv * 1000;
 	}
 }
 

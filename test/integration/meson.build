@@ -44,6 +44,7 @@ if os_name == 'linux'
     'websocket.py',
     'wss_tls.py',
     'multipath.py',
+    'adaptive.py',
     'device_raw_socket.py',
     'device_tap.py',
     'ns_ping.py',
