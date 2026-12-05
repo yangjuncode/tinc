@@ -304,6 +304,7 @@ static uint64_t datachannel_preamble_sequence;
 static bool datachannel_initialized;
 static bool datachannel_shutdown;
 static int datachannel_mode_global = 2; /* 0=no, 1=yes, 2=auto */
+static int datachannel_streams_global = 1; /* P4 DataChannelStreams 全局值，1-8 */
 static size_t datachannel_queue_bytes = 256 * 1024;
 static size_t datachannel_relay_queue_bytes = 256 * 1024;
 static bool datachannel_relay_enabled = true;
@@ -323,7 +324,8 @@ static bool dc_flush(datachannel_t *dc);
 static void dc_timeout(void *data);
 static bool dc_validate_accepted_peer(datachannel_t *dc, const char *name);
 static void dc_retry_callback(void *data);
-static void dc_start_peer(node_t *peer, datachannel_role_t role);
+static void dc_start_peer(node_t *peer, datachannel_role_t role, unsigned int stream_idx);
+static unsigned int dc_stream_count(node_t *peer);
 
 static size_t sockaddr_len(const sockaddr_t *sa) {
 	if(sa->sa.sa_family == AF_INET) {
@@ -684,7 +686,9 @@ static void dc_retry_callback(void *data) {
 	peer->datachannel_retry_role = -1;
 
 	if(role >= 0 && !datachannel_shutdown) {
-		dc_start_peer(peer, (datachannel_role_t)role);
+		for(unsigned int i = 0; i < dc_stream_count(peer); i++) {
+			dc_start_peer(peer, (datachannel_role_t)role, i);
+		}
 	}
 }
 
@@ -903,10 +907,6 @@ static bool dc_receive_record(void *handle, uint8_t type, const void *data, uint
 }
 
 static bool dc_validate_peer_preamble(datachannel_t *dc, const tdc1_preamble_t *p) {
-	if(p->stream_idx != 0) {
-		return false;
-	}
-
 	if(!dc->outgoing) {
 		dc->role = p->mode == TDC1_MODE_TRUNK ? DC_ROLE_TRUNK_SERVER : DC_ROLE_DIRECT;
 	}
@@ -917,7 +917,15 @@ static bool dc_validate_peer_preamble(datachannel_t *dc, const tdc1_preamble_t *
 
 	tdc1_mode_t expected_mode = dc->role == DC_ROLE_DIRECT ? TDC1_MODE_DIRECT : TDC1_MODE_TRUNK;
 
-	if(p->mode != expected_mode || p->stream_idx != dc->stream_idx) {
+	if(p->mode != expected_mode) {
+		return false;
+	}
+
+	/* P4：入站通道采用对端前导行的流编号（0-7），出站通道必须与拨号流一致。
+	   打洞会话的非零 stream 仍由 tcppunch_validate_punch_session 约束。 */
+	if(!dc->outgoing) {
+		dc->stream_idx = p->stream_idx;
+	} else if(p->stream_idx != dc->stream_idx) {
 		return false;
 	}
 
@@ -1217,11 +1225,11 @@ static void dc_process_input(datachannel_t *dc) {
 					sptps_stop(&dc->sptps);
 					dc->sptps_started = false;
 				}
-
-				continue;
 			}
 
-			return;
+			/* sptps_receive_data 单次最多处理一条记录；合并到达的后续记录
+			   必须继续循环消费，否则锁步握手双方互等新数据而死锁。 */
+			continue;
 		}
 
 		if(dc->state == DC_ACTIVE) {
@@ -1363,8 +1371,23 @@ static datachannel_t *dc_find(node_t *peer, datachannel_role_t role, unsigned in
 	return NULL;
 }
 
-static void dc_start_peer(node_t *peer, datachannel_role_t role) {
-	if(!peer || datachannel_shutdown || !datachannel_node_enabled(peer) || !peer->connection || dc_find(peer, role, 0, false)) {
+/* P4：到该邻居应维护的并行流数（host 覆盖优先，否则全局），钳制 1-8。 */
+static unsigned int dc_stream_count(node_t *peer) {
+	int v = peer && peer->datachannel_streams >= 0 ? peer->datachannel_streams : datachannel_streams_global;
+
+	if(v < 1) {
+		return 1;
+	}
+
+	if(v > 8) {
+		return 8;
+	}
+
+	return (unsigned int)v;
+}
+
+static void dc_start_peer(node_t *peer, datachannel_role_t role, unsigned int stream_idx) {
+	if(!peer || datachannel_shutdown || !datachannel_node_enabled(peer) || !peer->connection || stream_idx > 7 || dc_find(peer, role, stream_idx, false)) {
 		return;
 	}
 
@@ -1415,6 +1438,7 @@ static void dc_start_peer(node_t *peer, datachannel_role_t role) {
 	dc->socket = fd;
 	dc->outgoing = true;
 	dc->role = role;
+	dc->stream_idx = stream_idx;
 	dc->state = DC_CONNECTING;
 	dc->peer = peer;
 	dc->peer_key = peer->ecdsa;
@@ -1634,10 +1658,23 @@ void datachannel_peer_connected(node_t *peer) {
 
 	/* 显式 DataChannelVia 始终表示可信中继；auto 下的 ConnectTo 邻居也自动维护 Trunk。
 	   用户显式设置 DataChannel=yes 时，非中继直连邻居优先建立 direct 数据通道。 */
+	datachannel_role_t role;
+	bool start = false;
+
 	if(peer->datachannel_via || (connectto && mode == 2)) {
-		dc_start_peer(peer, DC_ROLE_TRUNK_CLIENT);
+		role = DC_ROLE_TRUNK_CLIENT;
+		start = true;
 	} else if(mode == 1 && peer->connection->outgoing) {
-		dc_start_peer(peer, DC_ROLE_DIRECT);
+		role = DC_ROLE_DIRECT;
+		start = true;
+	}
+
+	if(start) {
+		unsigned int streams = dc_stream_count(peer);
+
+		for(unsigned int i = 0; i < streams; i++) {
+			dc_start_peer(peer, role, i);
+		}
 	}
 }
 
@@ -1672,24 +1709,44 @@ void datachannel_peer_disconnected(node_t *peer) {
 	dc_suppress_trunk_retry = false;
 }
 
+/* 同角色多条 ACTIVE 流间按最少排队字节选择，天然在并行流上均衡负载。 */
+static datachannel_t *dc_pick_stream(node_t *peer, datachannel_role_t role) {
+	datachannel_t *best = NULL;
+	size_t best_queued = 0;
+
+	for list_each(datachannel_t, dc, datachannel_list) {
+		if(dc->close_pending || dc->write_error || dc->state != DC_ACTIVE || dc->role != role) {
+			continue;
+		}
+
+		if(peer && dc->peer != peer) {
+			continue;
+		}
+
+		size_t queued = dc->outbuf.len - dc->outbuf.offset;
+
+		if(!best || queued < best_queued) {
+			best = dc;
+			best_queued = queued;
+		}
+	}
+
+	return best;
+}
+
 static datachannel_t *dc_find_path(node_t *to) {
 	if(!to || !datachannel_configured()) {
 		return NULL;
 	}
 
-	datachannel_t *dc = dc_find(to, DC_ROLE_DIRECT, 0, true);
+	datachannel_t *dc = dc_pick_stream(to, DC_ROLE_DIRECT);
 
 	if(!dc) {
-		dc = dc_find(to, DC_ROLE_TRUNK_SERVER, 0, true);
+		dc = dc_pick_stream(to, DC_ROLE_TRUNK_SERVER);
 	}
 
 	if(!dc) {
-		for list_each(datachannel_t, candidate, datachannel_list) {
-			if(!candidate->close_pending && !candidate->write_error && candidate->state == DC_ACTIVE && candidate->role == DC_ROLE_TRUNK_CLIENT) {
-				dc = candidate;
-				break;
-			}
-		}
+		dc = dc_pick_stream(NULL, DC_ROLE_TRUNK_CLIENT);
 	}
 
 	return dc;
@@ -1776,6 +1833,7 @@ void datachannel_update_node_config(node_t *node, splay_tree_t *config) {
 	}
 
 	node->datachannel_mode = -1;
+	node->datachannel_streams = -1;
 	node->datachannel_via = false;
 
 	char *value = NULL;
@@ -1798,6 +1856,12 @@ void datachannel_update_node_config(node_t *node, splay_tree_t *config) {
 	if(get_config_bool(lookup_config(config, "DataChannelVia"), &via)) {
 		node->datachannel_via = via;
 	}
+
+	int streams = 0;
+
+	if(get_config_int(lookup_config(config, "DataChannelStreams"), &streams)) {
+		node->datachannel_streams = streams < 1 ? 1 : streams > 8 ? 8 : streams;
+	}
 }
 
 void datachannel_reload_config(void) {
@@ -1807,6 +1871,14 @@ void datachannel_reload_config(void) {
 	datachannel_relay_enabled = true;
 	datachannel_allow_transit = false;
 	datachannel_tcp_keepalive = true;
+
+	int streams = 0;
+
+	if(get_config_int(lookup_config(&config_tree, "DataChannelStreams"), &streams)) {
+		datachannel_streams_global = streams < 1 ? 1 : streams > 8 ? 8 : streams;
+	} else {
+		datachannel_streams_global = 1;
+	}
 
 	if(get_config_string(lookup_config(&config_tree, "DataChannel"), &value)) {
 		if(!strcasecmp(value, "yes")) {

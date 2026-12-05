@@ -182,3 +182,65 @@ with Test("TDC1 queue limit") as context:
 
 with Test("TDC1 trunk relay") as context:
     test_trunk(context)
+
+
+def count_active_streams(node: Tinc, role: str) -> int:
+    """统计 dump datachannels 中该角色 ACTIVE 流数量。"""
+    out, _ = node.cmd("dump", "datachannels")
+    count = 0
+    for line in out.splitlines():
+        parts = line.split()
+        # 格式：<peer> <role> <state> <stream_idx> ...
+        if len(parts) >= 4 and parts[1] == role and parts[2] == "active":
+            count += 1
+    return count
+
+
+def wait_for_streams(node: Tinc, role: str, want: int, timeout: float = 8.0) -> None:
+    """等待指定角色的 ACTIVE 流数量达到期望值。"""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        try:
+            if count_active_streams(node, role) >= want:
+                return
+        except Exception:
+            pass
+        time.sleep(0.1)
+    out, _ = node.cmd("dump", "datachannels")
+    raise AssertionError(f"timeout waiting for {want} active {role} streams on {node.name}:\n{out}")
+
+
+def test_streams(ctx: Test) -> None:
+    """P4：DataChannelStreams=3 时并行维护 3 条 direct 流并承载流量。"""
+    foo = init_netns_node(ctx, DIRECT_IP_A, "set DataChannel yes\n        set DataChannelStreams 3")
+    bar = init_netns_node(ctx, DIRECT_IP_B, "set DataChannel yes\n        set DataChannelStreams 3")
+
+    log.info("connect multi-stream direct pair %s <-> %s", foo, bar)
+    foo.add_script(bar.script_up)
+    start_node(foo)
+    cmd.exchange(foo, bar)
+    bar.add_script(foo.script_up)
+    bar.cmd("add", "ConnectTo", foo.name)
+    start_node(bar)
+    foo[bar.script_up].wait()
+    bar[foo.script_up].wait()
+
+    wait_for_streams(foo, "direct", 3)
+    wait_for_streams(bar, "direct", 3)
+
+    out, _ = foo.cmd("dump", "datachannels")
+    log.info("datachannels on %s:\n%s", foo, out)
+    stream_ids = set()
+    for line in out.splitlines():
+        parts = line.split()
+        if len(parts) >= 4 and parts[1] == "direct" and parts[2] == "active":
+            stream_ids.add(int(parts[3]))
+    check.equals({0, 1, 2}, stream_ids)
+
+    log.info("ping through multi-stream direct TDC1")
+    assert ext.ping(DIRECT_IP_B, foo.name)
+    wait_for_log(foo, "via TDC1")
+
+
+with Test("TDC1 parallel streams") as context:
+    test_streams(context)

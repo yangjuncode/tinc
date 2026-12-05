@@ -1782,6 +1782,7 @@ const var_t variables[] = {
 	{"ClampMSS", VAR_SERVER | VAR_HOST | VAR_SAFE},
 	{"Compression", VAR_SERVER | VAR_HOST | VAR_SAFE},
 	{"DataChannel", VAR_SERVER | VAR_HOST | VAR_SAFE},
+	{"DataChannelStreams", VAR_SERVER | VAR_HOST | VAR_SAFE},
 	{"DataChannelVia", VAR_HOST | VAR_SAFE},
 	{"Digest", VAR_SERVER | VAR_HOST},
 	{"Ed25519PublicKey", VAR_HOST},
