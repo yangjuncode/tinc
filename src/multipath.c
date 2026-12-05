@@ -1185,9 +1185,34 @@ void mp_handle_report(node_t *from, const void *vmsg) {
 
 	/* §6.4 REORDER 反馈：report_seq 必须匹配承载 REPORT，否则忽略。 */
 	if(msg->has_path_reorder && msg->reorder_report_seq == msg->report_seq) {
-		st->peer_verdict = msg->reorder_verdict;
-		st->peer_verdict_us = mp_now_us();
-		st->peer_rx_window = msg->rx_window_packets;
+		/* 一致性校验（审查加固）：verdict 必须与同报文字段自洽——认证通道内
+		   行为异常的对端不得用矛盾字段伪造放行门槛。只有 OK 会打开门控，
+		   故重点校验 OK 的必要条件；不一致时按无反馈处理（fail closed）。 */
+		bool consistent = true;
+
+		if(msg->reorder_verdict == PATHCTL_REORDER_OK) {
+			uint64_t rxwin = msg->rx_window_packets;
+
+			if(!rxwin || msg->sample_count < 20
+			                || (uint64_t)msg->max_seq_lag + msg->margin_packets > rxwin / 2) {
+				consistent = false;
+			}
+		}
+
+		if(msg->reorder_verdict > PATHCTL_REORDER_REQUIRE_SINGLE) {
+			consistent = false;
+		}
+
+		if(consistent) {
+			st->peer_verdict = msg->reorder_verdict;
+			st->peer_verdict_us = mp_now_us();
+			st->peer_rx_window = msg->rx_window_packets;
+		} else {
+			logger(DEBUG_PROTOCOL, LOG_WARNING,
+			       "Inconsistent PATH_REORDER feedback from %s (verdict=%u samples=%u lag=%u margin=%u rxwin=%u), ignored",
+			       from->name, msg->reorder_verdict, msg->sample_count,
+			       msg->max_seq_lag, msg->margin_packets, msg->rx_window_packets);
+		}
 	}
 }
 
@@ -1319,12 +1344,12 @@ int mp_dump_path(node_t *n, char *buf, int buflen) {
 
 	mp_path_state_t *p = &st->udp;
 	int len = snprintf(buf, (size_t)buflen,
-	                   "udp-direct path_id=%u tx_probe=%u rtt=%.1fms loss1s=%s%.1f%% loss4s=%s%.1f%% rate=%luB/s rx_epoch=%u limit=%s degraded=%u verdict=%u rxwin=%u",
+	                   "udp-direct path_id=%u tx_probe=%u rtt=%.1fms loss1s=%s%.1f%% loss4s=%s%.1f%% rate=%luB/s rx_epoch=%u limit=%s(%lu) degraded=%u verdict=%u rxwin=%u",
 	                   p->path_id, p->tx_probe, p->srtt_us / 1000.0,
 	                   p->loss_1s_valid ? "" : "n/a:", p->loss_1s * 100,
 	                   p->loss_4s_valid ? "" : "n/a:", p->loss_4s * 100,
 	                   (unsigned long)p->delivered_rate, st->rx_udp.rx_epoch,
-	                   p->rate_limit ? "on" : "off", p->degraded ? 1 : 0,
+	                   p->rate_limit ? "on" : "off", (unsigned long)p->rate_limit, p->degraded ? 1 : 0,
 	                   st->peer_verdict_us ? st->peer_verdict : 0, st->peer_rx_window);
 
 	/* 有探测活动的 TDC1 流路径追加一行一条。 */

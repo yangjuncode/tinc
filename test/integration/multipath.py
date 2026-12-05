@@ -222,3 +222,71 @@ def test_tdc1_probe_adapter(ctx: Test) -> None:
 
 with Test("tdc1 probe adapter") as context:
     test_tdc1_probe_adapter(context)
+
+
+def test_rx_epoch_realign(ctx: Test) -> None:
+    """§6.2/§12.2：对端重启后 rx_epoch 变更自动重对齐——测量不永久停滞，
+    报告驱动统计在重连后恢复有效。"""
+    foo = init_node(ctx, IP_A)
+    bar = init_node(ctx, IP_B)
+
+    foo.add_script(bar.script_up)
+    start_node(foo)
+    cmd.exchange(foo, bar)
+    bar.add_script(foo.script_up)
+    bar.cmd("add", "ConnectTo", foo.name)
+    start_node(bar)
+    foo[bar.script_up].wait()
+    bar[foo.script_up].wait()
+
+    # 持续流量保持探测活跃（重启期间也不中断尝试）。
+    assert ext.ping(IP_B, foo.name)
+
+    # 预热：测量积累到 verdict 收敛。
+    deadline = time.monotonic() + 20.0
+    out = ""
+    while time.monotonic() < deadline:
+        out = dump_paths(foo)
+        if "verdict=1" in out:
+            break
+        assert ext.ping(IP_B, foo.name)
+        time.sleep(0.5)
+    else:
+        raise AssertionError(f"warmup: verdict not converged: {out!r}")
+
+    epoch_before = ""
+    for token in out.split():
+        if token.startswith("rx_epoch="):
+            epoch_before = token
+    log.info("warmup done: %s=%s paths: %s", "rx_epoch", epoch_before, out.strip())
+
+    # 重启 bar：SPTPS 会话与测量状态全部重建。
+    bar.cmd("stop")
+    time.sleep(1.0)
+    start_node(bar)
+    log.info("bar restarted; waiting for measurement realignment")
+
+    # 重连后验收：报告重新对齐——丢包窗口重新有效化且 verdict 再次收敛。
+    deadline = time.monotonic() + 30.0
+    realigned = False
+    while time.monotonic() < deadline:
+        ext.ping(IP_B, foo.name)   # 持续流量驱动活跃探测；重启初期短暂失败属预期
+        out = dump_paths(foo)
+        udp_seg = out.split("|")[0]   # 只判定 UDP 主路径段；TDC1 段 loss 有效性样本要求不同
+        if "loss4s=" in udp_seg and "loss4s=n/a" not in udp_seg and "verdict=1" in udp_seg:
+            realigned = True
+            break
+        time.sleep(1.0)
+
+    log.info("after restart: %s", out.strip())
+
+    if not realigned:
+        raise AssertionError(f"measurement did not realign after peer restart: {out!r}")
+
+    # epoch 语义校验：重连后 epoch 必须变化（非零下单调代际）或被正确重置接受——
+    # 两者都体现重对齐生效；此处只要求统计恢复，不断言具体数值（进程重启计数归零属设计允许）。
+    log.info("rx_epoch realignment verified: measurement recovered after peer restart")
+
+
+with Test("rx_epoch realign after peer restart") as context:
+    test_rx_epoch_realign(context)

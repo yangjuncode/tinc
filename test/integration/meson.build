@@ -45,6 +45,7 @@ if os_name == 'linux'
     'wss_tls.py',
     'multipath.py',
     'adaptive.py',
+    'netem_aimd.py',
     'device_raw_socket.py',
     'device_tap.py',
     'ns_ping.py',
@@ -98,11 +99,14 @@ foreach test_name : tests
   endif
   env.set('TEST_NAME', test_name)
 
+  # AIMD 收敛/恢复验收需要完整整形-观察-恢复周期， timeout 放宽
+  test_timeout = test_name == 'netem_aimd.py' ? 150 : 60
+
   test(test_name,
        python,
        args: test_src / test_name,
        suite: 'integration',
-       timeout: 60,
+       timeout: test_timeout,
        env: env,
        depends: deps_test,
        workdir: test_wd)
