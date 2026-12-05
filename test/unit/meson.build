@@ -59,6 +59,9 @@ tests = {
   'tcppunch_conflict': {
     'code': 'test_tcppunch_conflict.c',
   },
+  'transport': {
+    'code': 'test_transport.c',
+  },
   'proxy': {
     'code': 'test_proxy.c',
   },

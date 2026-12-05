@@ -28,6 +28,7 @@
 #include "datachannel.h"
 #include "logger.h"
 #include "meta.h"
+#include "transport.h"
 #include "net.h"
 #include "protocol.h"
 #include "utils.h"
@@ -183,17 +184,20 @@ bool receive_meta(connection_t *c) {
 		return false;
 	}
 
-	inlen = recv(c->socket, inbuf, sizeof(inbuf) - c->inbuf.len, 0);
+	size_t nread = 0;
+	tr_result_t tr = transport_read(connection_transport(c), inbuf, sizeof(inbuf) - c->inbuf.len, &nread);
+	inlen = (ssize_t)nread;
 
-	if(inlen <= 0) {
-		if(!inlen || !sockerrno) {
+	if(tr != TR_OK) {
+		if(tr == TR_EOF) {
 			logger(DEBUG_CONNECTIONS, LOG_NOTICE, "Connection closed by %s (%s)",
 			       c->name, c->hostname);
-		} else if(sockwouldblock(sockerrno)) {
+		} else if(tr == TR_WANT_READ) {
 			return true;
-		} else
-			logger(DEBUG_ALWAYS, LOG_ERR, "Metadata socket read error for %s (%s): %s",
-			       c->name, c->hostname, sockstrerror(sockerrno));
+		} else {
+			logger(DEBUG_ALWAYS, LOG_ERR, "Metadata socket read error for %s (%s)",
+			       c->name, c->hostname);
+		}
 
 		return false;
 	}

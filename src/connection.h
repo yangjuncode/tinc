@@ -96,6 +96,7 @@ typedef struct connection_t {
 	int protocol_minor;             /* used protocol */
 
 	int socket;                     /* socket used for this connection */
+	struct transport_t *transport;  /* event-driven transport chain, lazy raw wrapper around socket */
 	uint32_t options;               /* options for this connection */
 	connection_status_t status;     /* status info */
 	int estimated_weight;           /* estimation for the weight of the edge for this connection */
@@ -135,6 +136,7 @@ extern connection_t *everyone;
 
 extern void init_connections(void);
 extern void exit_connections(void);
+extern struct transport_t *connection_transport(connection_t *c);
 extern void free_connection(connection_t *c);
 extern connection_t *new_connection(void) ATTR_MALLOC ATTR_DEALLOCATOR(free_connection);
 extern void connection_add(connection_t *c);

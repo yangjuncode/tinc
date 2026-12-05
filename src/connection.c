@@ -27,6 +27,7 @@
 #include "control_common.h"
 #include "logger.h"
 #include "net.h"
+#include "transport.h"
 #include "rsa.h"
 #include "utils.h"
 #include "xalloc.h"
@@ -116,6 +117,18 @@ void free_legacy_ctx(legacy_ctx_t *ctx) {
 }
 #endif
 
+transport_t *connection_transport(connection_t *c) {
+	if(!c) {
+		return NULL;
+	}
+
+	if(!c->transport && c->socket >= 0) {
+		c->transport = transport_raw_new(c->socket);
+	}
+
+	return c->transport;
+}
+
 void free_connection(connection_t *c) {
 	if(!c) {
 		return;
@@ -136,7 +149,17 @@ void free_connection(connection_t *c) {
 
 	io_del(&c->io);
 
-	if(c->socket > 0) {
+	if(c->transport) {
+		/* fd 所有权在 transport 链底层 raw 层；tarpit 接管 fd 时先从链上摘除。 */
+		if(c->status.tarpit && c->socket > 0) {
+			tarpit(c->socket);
+			transport_detach_fd(c->transport, c->socket);
+		}
+
+		transport_free_chain(c->transport);
+		c->transport = NULL;
+		c->socket = -1;
+	} else if(c->socket > 0) {
 		if(c->status.tarpit) {
 			tarpit(c->socket);
 		} else {

@@ -152,6 +152,7 @@ src_tincd = [
   'connection.c',
   'datachannel.c',
   'pathctl.c',
+  'transport.c',
   'tcppunch.c',
   'control.c',
   'dummy_device.c',
