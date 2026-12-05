@@ -58,41 +58,6 @@ bool bypass_security = false;
 int invitation_lifetime;
 ecdsa_t *invitation_key = NULL;
 
-static bool send_proxyrequest(connection_t *c) {
-	switch(proxytype) {
-	case PROXY_HTTP: {
-		char *host;
-		char *port;
-
-		sockaddr2str(&c->address, &host, &port);
-		send_request(c, "CONNECT %s:%s HTTP/1.1\r\n\r", host, port);
-		free(host);
-		free(port);
-		return true;
-	}
-
-	case PROXY_SOCKS4:
-	case PROXY_SOCKS5: {
-		size_t reqlen = socks_req_len(proxytype, &c->address);
-		uint8_t *req = alloca(reqlen);
-		c->tcplen = create_socks_req(proxytype, req, &c->address);
-		return c->tcplen ? send_meta(c, req, reqlen) : false;
-	}
-
-	case PROXY_SOCKS4A:
-		logger(DEBUG_ALWAYS, LOG_ERR, "Proxy type not implemented yet");
-		return false;
-
-	case PROXY_EXEC:
-		return true;
-
-	case PROXY_NONE:
-	default:
-		logger(DEBUG_ALWAYS, LOG_ERR, "Unknown proxy type");
-		return false;
-	}
-}
-
 bool send_id(connection_t *c) {
 	gettimeofday(&c->start, NULL);
 
@@ -110,11 +75,6 @@ bool send_id(connection_t *c) {
 			}
 		}
 	}
-
-	if(proxytype && c->outgoing)
-		if(!send_proxyrequest(c)) {
-			return false;
-		}
 
 	return send_request(c, "%d %s %d.%d", ID, myself->connection->name, myself->connection->protocol_major, minor);
 }

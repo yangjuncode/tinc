@@ -36,6 +36,7 @@
 #include "net.h"
 #include "tls.h"
 #include "transport.h"
+#include "transport_proxy.h"
 #include "netutl.h"
 #include "protocol.h"
 #include "utils.h"
@@ -647,13 +648,19 @@ static void handle_meta_io(void *data, int flags) {
 		c->status.connecting = false;
 	}
 
-	/* 传输层握手阶段（ws/tls）：raw 立即完成，行为与既有路径一致；
-	   ws 需先完成 HTTP Upgrade 才允许 meta 协议字节流出。 */
+	/* 传输层握手阶段（proxy/tls/ws）：自底向上推进，下层 DONE 立即在同一回调
+	   试下一层，直到整链 ready 或某层阻塞；挂当前未完成层的实际事件兴趣。
+	   这是多层链（ws -> tls -> proxy -> raw）不在层间死锁的关键。 */
 	if(!c->transport_ready) {
 		transport_t *t = connection_transport(c);
-		transport_t *layer = t ? transport_chain_incomplete_layer(t) : NULL;
 
-		if(layer) {
+		for(int guard = 0; guard < 8; guard++) {
+			transport_t *layer = t ? transport_chain_incomplete_layer(t) : NULL;
+
+			if(!layer) {
+				break;
+			}
+
 			tr_result_t tr = transport_handshake_step(layer);
 
 			if(tr == TR_ERR || tr == TR_EOF) {
@@ -662,11 +669,23 @@ static void handle_meta_io(void *data, int flags) {
 				return;
 			}
 
-			io_set(&c->io, transport_want_events(layer));
-
-			if(transport_chain_incomplete_layer(t)) {
+			if(tr == TR_WANT_READ || tr == TR_WANT_WRITE) {
+				io_set(&c->io, transport_want_events(layer));
 				return;
 			}
+
+			/* TR_OK：该层可能完成或阶段推进；循环重评链，防止层间死锁。
+			   层内阻塞时其 step 必返回 WANT_*，故循环不会空转。 */
+			if(!transport_chain_incomplete_layer(t)) {
+				break;
+			}
+		}
+
+		if(t && transport_chain_incomplete_layer(t)) {
+			/* guard 耗尽仍未完成：按当前未完成层兴趣挂事件，避免死循环。 */
+			transport_t *layer = transport_chain_incomplete_layer(t);
+			io_set(&c->io, transport_want_events(layer));
+			return;
 		}
 
 		c->transport_ready = true;
@@ -941,47 +960,90 @@ begin:
 		c->ep_scheme = outgoing->ep_attempt->scheme;
 		c->ep_host = xstrdup(outgoing->ep_attempt->host);
 		c->ep_path = xstrdup(outgoing->ep_attempt->path);
-
-		if(c->ep_scheme == EP_WS || c->ep_scheme == EP_WSS) {
-			if(proxytype) {
-				logger(DEBUG_ALWAYS, LOG_WARNING, "WebSocket over proxy is not yet supported; connecting raw to %s", c->ep_host);
-			} else {
-				bool wss = c->ep_scheme == EP_WSS;
-				char *port = NULL;
-				sockaddr2str(&c->address, NULL, &port);
-				transport_t *raw = transport_raw_new(c->socket);
-				transport_t *lower = raw;
-
-				if(wss) {
-					/* 链顺序 ws -> tls -> raw；SNI/主机名验证用原始 endpoint host。 */
-					lower = transport_tls_client_new(lower, c->ep_host,
-					                                 outgoing->ep_attempt->ca_file,
-					                                 outgoing->ep_attempt->insecure);
-
-					if(!lower) {
-						logger(DEBUG_ALWAYS, LOG_ERR, "Could not create TLS client transport for %s", c->ep_host);
-						/* raw 拥有 fd；释放链即关闭，避免 free_connection 二次关闭。 */
-						transport_free_chain(raw);
-						c->socket = -1;
-						free(port);
-						free_connection(c);
-						return false;
-					}
-				}
-
-				c->transport = transport_ws_client_new(lower, c->ep_host,
-				                                     port ? port : (wss ? "443" : "80"),
-				                                     c->ep_path, outgoing->ep_attempt->host_override,
-				                                     outgoing->ep_attempt->headers);
-				free(port);
-
-				if(websocket_ping_interval > 0) {
-					transport_ws_set_ping_interval(c->transport, websocket_ping_interval);
-				}
-			}
-		}
 	} else {
 		c->ep_scheme = EP_RAW;
+	}
+
+	/* exec 代理不支持 URL 端点（设计：明确拒绝，不隐式降级裸连）。 */
+	if(proxytype == PROXY_EXEC && c->ep_scheme != EP_RAW) {
+		logger(DEBUG_ALWAYS, LOG_WARNING, "Proxy type exec does not support ws/wss endpoints; skipping candidate for %s", c->ep_host ? c->ep_host : c->name);
+		free_connection(c);
+		goto begin;
+	}
+
+	/* socks4a 未实现：明确拒绝而非冒充 socks4。 */
+	if(proxytype == PROXY_SOCKS4A) {
+		logger(DEBUG_ALWAYS, LOG_ERR, "Proxy type socks4a is not supported");
+		free_connection(c);
+		goto begin;
+	}
+
+	/* 统一出站链组装：raw -> proxy（可选） -> tls（仅 wss） -> ws（仅 ws/wss）。
+	   链未完成前 meta 不发出任何字节；代理协商由 transport_proxy 层独立完成。 */
+	{
+		bool need_proxy = proxytype == PROXY_HTTP || proxytype == PROXY_SOCKS4 || proxytype == PROXY_SOCKS5;
+		bool need_ws = c->ep_scheme == EP_WS || c->ep_scheme == EP_WSS;
+		bool wss = c->ep_scheme == EP_WSS;
+
+		if(need_proxy || need_ws) {
+			transport_t *raw = transport_raw_new(c->socket);
+			transport_t *lower = raw;
+			bool chain_ok = true;
+
+			if(need_proxy) {
+				transport_t *px = transport_proxy_new(lower, proxytype, proxyuser, proxypass, &c->address);
+
+				if(!px) {
+					logger(DEBUG_ALWAYS, LOG_ERR, "Could not create proxy transport for %s (type/target unsupported)", c->name);
+					chain_ok = false;
+				} else {
+					lower = px;
+				}
+			}
+
+			if(chain_ok && wss) {
+				/* SNI/主机名验证用原始 endpoint host，不用代理地址替代。 */
+				transport_t *tls = transport_tls_client_new(lower, c->ep_host,
+				                                          outgoing->ep_attempt ? outgoing->ep_attempt->ca_file : NULL,
+				                                          outgoing->ep_attempt ? outgoing->ep_attempt->insecure : false);
+
+				if(!tls) {
+					logger(DEBUG_ALWAYS, LOG_ERR, "Could not create TLS client transport for %s", c->ep_host);
+					chain_ok = false;
+				} else {
+					lower = tls;
+				}
+			}
+
+			if(chain_ok && need_ws) {
+				char *port = NULL;
+				sockaddr2str(&c->address, NULL, &port);
+				c->transport = transport_ws_client_new(lower, c->ep_host,
+				                                     port ? port : (wss ? "443" : "80"),
+				                                     c->ep_path,
+				                                     outgoing->ep_attempt ? outgoing->ep_attempt->host_override : NULL,
+				                                     outgoing->ep_attempt ? outgoing->ep_attempt->headers : NULL);
+				free(port);
+
+				if(!c->transport) {
+					chain_ok = false;
+				} else if(websocket_ping_interval > 0) {
+					transport_ws_set_ping_interval(c->transport, websocket_ping_interval);
+				}
+			} else if(chain_ok) {
+				/* 裸 meta + 代理：顶层即代理层。 */
+				c->transport = lower;
+			}
+
+			if(!chain_ok) {
+				/* raw 拥有 fd；释放链即关闭，避免 free_connection 二次关闭。
+				   消耗同一候选游标继续下一候选，不跳过重试。 */
+				transport_free_chain(raw);
+				c->socket = -1;
+				free_connection(c);
+				goto begin;
+			}
+		}
 	}
 	c->outmaclength = myself->connection->outmaclength;
 	c->last_ping_time = now.tv_sec;

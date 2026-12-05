@@ -1332,12 +1332,20 @@ static void dc_handle_io_inner(datachannel_t *dc, int flags) {
 		}
 
 		if(dc->transport && !transport_chain_handshake_done(dc->transport)) {
-			transport_t *layer = transport_chain_incomplete_layer(dc->transport);
-			tr_result_t tr = transport_handshake_step(layer);
+			/* 与 meta 相同的多层连续推进：proxy/tls/ws 链不在层间死锁。 */
+			for(int guard = 0; guard < 8 && !transport_chain_handshake_done(dc->transport); guard++) {
+				transport_t *layer = transport_chain_incomplete_layer(dc->transport);
+				tr_result_t tr = transport_handshake_step(layer);
 
-			if(tr == TR_ERR || tr == TR_EOF) {
-				dc_close(dc, "transport handshake failed");
-				return;
+				if(tr == TR_ERR || tr == TR_EOF) {
+					dc_close(dc, "transport handshake failed");
+					return;
+				}
+
+				if(tr == TR_WANT_READ || tr == TR_WANT_WRITE) {
+					dc_update_io(dc);
+					return;
+				}
 			}
 
 			if(!transport_chain_handshake_done(dc->transport)) {

@@ -286,14 +286,11 @@ bool receive_meta(connection_t *c) {
 				}
 
 				if(!c->node) {
-					if(c->outgoing && c->allow_request == ID && (proxytype == PROXY_SOCKS4 || proxytype == PROXY_SOCKS5)) {
-						if(!check_socks_resp(proxytype, tcpbuffer, c->tcplen)) {
-							return false;
-						}
-					} else {
-						logger(DEBUG_CONNECTIONS, LOG_ERR, "c->tcplen set but c->node is NULL!");
-						abort();
-					}
+					/* 旧代理协商已迁移 transport_proxy 层；协商后 tcplen
+					   只会来自授权数据通道，无 node 即协议错误。 */
+					logger(DEBUG_CONNECTIONS, LOG_ERR, "c->tcplen set but c->node is NULL!");
+					free(tcpbuffer);
+					return false;
 				} else {
 					if(c->allow_request == ALL) {
 						receive_tcppacket(c, tcpbuffer, c->tcplen);
