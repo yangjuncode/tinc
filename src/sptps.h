@@ -111,6 +111,30 @@ extern bool sptps_start(sptps_t *s, void *handle, bool initiator, bool datagram,
 extern bool sptps_stop(sptps_t *s);
 extern bool sptps_send_record(sptps_t *s, uint8_t type, const void *data, uint16_t len);
 extern size_t sptps_receive_data(sptps_t *s, const void *data, size_t len);
+
+/* P3 扩展接收结果（设计 §6.1）：区分认证新包 / 认证重复包 / 错误，
+   不破坏 sptps_receive_data() 的 consumed 字节数语义。 */
+typedef enum sptps_recv_result_t {
+	SPTPS_RECV_OK = 0,      /* MAC 认证通过且序号新 */
+	SPTPS_RECV_DUP,         /* MAC 认证通过，但序号在重放窗口内已收到 */
+	SPTPS_RECV_ERR,         /* MAC/解密失败、过旧超出窗口或状态异常 */
+} sptps_recv_result_t;
+
+typedef enum sptps_recv_reason_t {
+	SPTPS_RECV_REASON_NONE = 0,
+	SPTPS_RECV_REASON_REPLAY_WINDOW,    /* 过旧超出重放窗口 */
+	SPTPS_RECV_REASON_DECRYPT,          /* MAC/解密失败 */
+	SPTPS_RECV_REASON_STATE,            /* 状态异常/序号远期跳转等 */
+} sptps_recv_reason_t;
+
+typedef struct sptps_recv_info_t {
+	sptps_recv_result_t result;
+	sptps_recv_reason_t reason;
+	uint32_t seqno;
+	bool seqno_valid;               /* 仅认证通过的包携带有效序号（供重排观测） */
+} sptps_recv_info_t;
+
+extern size_t sptps_receive_data_ex(sptps_t *s, const void *data, size_t len, sptps_recv_info_t *info);
 extern bool sptps_force_kex(sptps_t *s);
 extern bool sptps_verify_datagram(sptps_t *s, const void *data, size_t len);
 

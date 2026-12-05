@@ -692,7 +692,16 @@ void receive_sptps_datagram(node_t *from, node_t *to, const uint8_t *data, size_
 		return;
 	}
 
-	if(!sptps_receive_data(&from->sptps, data, len)) {
+	sptps_recv_info_t rinfo;
+	size_t consumed = sptps_receive_data_ex(&from->sptps, data, len, &rinfo);
+
+	if(rinfo.result == SPTPS_RECV_DUP) {
+		/* 认证通过但窗口内重复（设计 §6.1）：静默丢弃，不触发 rekey。 */
+		logger(DEBUG_TRAFFIC, LOG_DEBUG, "Duplicate SPTPS datagram from %s seqno %u, silently dropped", from->name, rinfo.seqno);
+		return;
+	}
+
+	if(!consumed) {
 		if(from->last_req_key < now.tv_sec - 10) {
 			logger(DEBUG_PROTOCOL, LOG_ERR, "Failed to decode SPTPS datagram from %s (%s), restarting SPTPS", from->name, from->hostname);
 			send_req_key(from);

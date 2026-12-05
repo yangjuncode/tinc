@@ -93,6 +93,12 @@ tests = {
   },
 }
 
+tests += {
+  'sptps_recv': {
+    'code': 'test_sptps_recv.c',
+  },
+}
+
 if cdata.has('HAVE_TLS_OPENSSL')
   tests += {
     'tls': {

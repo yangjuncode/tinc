@@ -533,7 +533,13 @@ bool sptps_verify_datagram(sptps_t *s, const void *vdata, size_t len) {
 }
 
 // Receive incoming data, datagram version.
-static bool sptps_receive_data_datagram(sptps_t *s, const uint8_t *data, size_t len) {
+static bool sptps_receive_data_datagram_ex(sptps_t *s, const uint8_t *data, size_t len, sptps_recv_info_t *info) {
+	if(info) {
+		memset(info, 0, sizeof(*info));
+		info->result = SPTPS_RECV_ERR;
+		info->reason = SPTPS_RECV_REASON_STATE;
+	}
+
 	if(len < (s->instate ? 21 : 5)) {
 		return error(s, EIO, "Received short packet");
 	}
@@ -567,11 +573,47 @@ static bool sptps_receive_data_datagram(sptps_t *s, const uint8_t *data, size_t 
 	size_t outlen;
 
 	if(!chacha_poly1305_decrypt(s->incipher, seqno, data, len, buffer, &outlen)) {
+		if(info) {
+			info->reason = SPTPS_RECV_REASON_DECRYPT;
+		}
+
 		return error(s, EIO, "Failed to decrypt and verify packet");
 	}
 
+	/* 认证已通过：序号对重排观测有效。 */
+	if(info) {
+		info->seqno = seqno;
+		info->seqno_valid = true;
+	}
+
+	/* 窗口内重复包分类（设计 §6.1）：认证通过但序号已收到——
+	   静默丢弃载荷，不走 error()，上游不得触发 send_req_key()。
+	   late[] 位为 1 表示该序号尚未收到（迟到新包），0 表示已收到（重复）。 */
+	if(s->replaywin && seqno < s->inseqno
+	   && !(s->inseqno >= s->replaywin * 8 && seqno < s->inseqno - s->replaywin * 8)
+	   && !(s->late[(seqno / 8) % s->replaywin] & (1 << seqno % 8))) {
+		if(info) {
+			info->result = SPTPS_RECV_DUP;
+			info->reason = SPTPS_RECV_REASON_NONE;
+		}
+
+		return true;
+	}
+
+	bool beyond_window = s->replaywin && seqno < s->inseqno
+	                     && s->inseqno >= s->replaywin * 8 && seqno < s->inseqno - s->replaywin * 8;
+
 	if(!sptps_check_seqno(s, seqno, true)) {
+		if(info && beyond_window) {
+			info->reason = SPTPS_RECV_REASON_REPLAY_WINDOW;
+		}
+
 		return false;
+	}
+
+	if(info) {
+		info->result = SPTPS_RECV_OK;
+		info->reason = SPTPS_RECV_REASON_NONE;
 	}
 
 	// Append a NULL byte for safety.
@@ -600,6 +642,45 @@ static bool sptps_receive_data_datagram(sptps_t *s, const uint8_t *data, size_t 
 	}
 
 	return true;
+}
+
+static bool sptps_receive_data_datagram(sptps_t *s, const uint8_t *data, size_t len) {
+	return sptps_receive_data_datagram_ex(s, data, len, NULL);
+}
+
+/* P3 扩展接收入口：datagram 模式给出精确结果分类；流模式退化为 OK/ERR 粗分类。 */
+size_t sptps_receive_data_ex(sptps_t *s, const void *vdata, size_t len, sptps_recv_info_t *info) {
+	if(info) {
+		memset(info, 0, sizeof(*info));
+		info->result = SPTPS_RECV_ERR;
+		info->reason = SPTPS_RECV_REASON_STATE;
+	}
+
+	if(!s->state) {
+		error(s, EIO, "Invalid session state zero");
+		return 0;
+	}
+
+	if(s->datagram) {
+		bool ok = sptps_receive_data_datagram_ex(s, vdata, len, info);
+
+		if(info && ok && info->result == SPTPS_RECV_ERR) {
+			/* 握手阶段记录等非数据报路径：认证语义不适用，按 OK 交付。 */
+			info->result = SPTPS_RECV_OK;
+			info->reason = SPTPS_RECV_REASON_NONE;
+		}
+
+		return ok ? len : 0;
+	}
+
+	size_t consumed = sptps_receive_data(s, vdata, len);
+
+	if(info) {
+		info->result = consumed ? SPTPS_RECV_OK : SPTPS_RECV_ERR;
+		info->reason = consumed ? SPTPS_RECV_REASON_NONE : SPTPS_RECV_REASON_STATE;
+	}
+
+	return consumed;
 }
 
 // Receive incoming data. Check if it contains a complete record, if so, handle it.
