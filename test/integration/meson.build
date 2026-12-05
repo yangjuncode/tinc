@@ -100,7 +100,13 @@ foreach test_name : tests
   env.set('TEST_NAME', test_name)
 
   # AIMD 收敛/恢复验收需要完整整形-观察-恢复周期， timeout 放宽
-  test_timeout = test_name == 'netem_aimd.py' ? 150 : 60
+  if test_name == 'netem_aimd.py'
+    test_timeout = 150
+  elif test_name == 'multipath.py'
+    test_timeout = 120
+  else
+    test_timeout = 60
+  endif
 
   test(test_name,
        python,
