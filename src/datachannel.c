@@ -30,6 +30,7 @@
 #endif
 
 #include "datachannel.h"
+#include "multipath.h"
 #include "endpoint.h"
 #include "netutl.h"
 #include "tcppunch.h"
@@ -946,6 +947,12 @@ static bool dc_receive_record(void *handle, uint8_t type, const void *data, uint
 		dc->established = now.tv_sec;
 		dc->last_rx = now.tv_sec;
 		dc->deadline = 0;
+
+		/* §6.2：通道（重）建立，到达测量通道更换 epoch 重新计数。 */
+		if(dc->role == DC_ROLE_DIRECT && dc->peer) {
+			mp_rx_channel_reset(dc->peer, MP_PATH_TDC1_BASE + (uint8_t)dc->stream_idx);
+		}
+
 		struct timeval tv = {1, 0};
 		timeout_set(&dc->timeout, &tv);
 
@@ -1147,7 +1154,10 @@ static void dc_deliver_frame(datachannel_t *dc, const uint8_t *payload, size_t l
 	}
 
 	if(to_self) {
+		/* §6.2 到达路径作用域：标记本帧经由的 TDC1 流，供测量/回复 adapter 定位。 */
+		mp_arrival_path_id = MP_PATH_TDC1_BASE + (int)dc->stream_idx;
 		receive_sptps_datagram(from, myself, datagram, datagram_len);
+		mp_arrival_path_id = MP_PATH_UDP_DIRECT;
 		return;
 	}
 
@@ -1851,6 +1861,53 @@ bool datachannel_has_active_direct(node_t *peer) {
 
 bool datachannel_has_active_path(node_t *to) {
 	return dc_find_path(to) != NULL;
+}
+
+/* P3 测量 adapter：peer 方向活跃 direct 流位掩码（bit i = stream i）。 */
+unsigned int datachannel_active_stream_mask(node_t *peer) {
+	unsigned int mask = 0;
+
+	if(!peer || !datachannel_list) {
+		return 0;
+	}
+
+	for list_each(datachannel_t, dc, datachannel_list) {
+		if(dc->peer == peer && dc->role == DC_ROLE_DIRECT && dc->state == DC_ACTIVE
+		                && !dc->close_pending && !dc->write_error && dc->stream_idx < 8) {
+			mask |= 1u << dc->stream_idx;
+		}
+	}
+
+	return mask;
+}
+
+/* P3 测量 adapter：向指定 direct 流定路发送（PIN_PATH/REPLY_PATH 用）。
+   仅测量/control 小记录使用；不存在的流返回 false。 */
+bool datachannel_send_datagram_stream(node_t *to, node_t *from, const void *data, size_t len, unsigned int stream_idx) {
+	if(!to || !from || !data || stream_idx > 7) {
+		return false;
+	}
+
+	datachannel_t *dc = dc_find(to, DC_ROLE_DIRECT, stream_idx, true);
+
+	if(!dc || dc->close_pending || dc->write_error) {
+		return false;
+	}
+
+	size_t payload_len = sizeof(node_id_t) * 2 + len;
+
+	if(payload_len > TDC1_MAX_PAYLOAD) {
+		return false;
+	}
+
+	uint8_t header[3] = {(uint8_t)(payload_len >> 8), (uint8_t)payload_len, TDC1_FRAME_DATA};
+	buffer_add(&dc->outbuf, (const char *)header, sizeof(header));
+	memcpy(buffer_prepare(&dc->outbuf, (uint32_t)sizeof(node_id_t)), &to->id, sizeof(node_id_t));
+	memcpy(buffer_prepare(&dc->outbuf, (uint32_t)sizeof(node_id_t)), &from->id, sizeof(node_id_t));
+	buffer_add(&dc->outbuf, data, (uint32_t)len);
+	dc_update_io(dc);
+	dc_flush(dc);
+	return true;
 }
 
 bool datachannel_send_datagram(node_t *to, node_t *from, const void *data, size_t len) {

@@ -1077,9 +1077,17 @@ bool send_sptps_data(node_t *to, node_t *from, int type, const void *data, size_
 	bool relay_supported = (relay->options >> 24) >= 4;
 	bool tcponly = (myself->options | relay->options) & OPTION_TCPONLY;
 
-	/* P3 固定路径发送：PATH_PING/PONG 须测量 UDP 直路径本体，
-	   绕过 TDC1/PreferTCP 调度直接走 UDP。 */
-	bool pin_udp = send_ctx_active && active_send_ctx.mode == SEND_MODE_PIN_PATH
+	/* P3 固定路径发送：PATH_PING/PONG 须测量指定路径本体。
+	   TDC1 定路：PIN/REPLY 且 path_id 2..9 时经指定 direct 流发送。 */
+	if(send_ctx_active && (active_send_ctx.mode == SEND_MODE_PIN_PATH || active_send_ctx.mode == SEND_MODE_REPLY_PATH)
+	                && active_send_ctx.pinned_path_id >= MP_PATH_TDC1_BASE
+	                && active_send_ctx.pinned_path_id < MP_PATH_TDC1_BASE + 8) {
+		return datachannel_send_datagram_stream(to, from, data, len,
+		                                        active_send_ctx.pinned_path_id - MP_PATH_TDC1_BASE);
+	}
+
+	/* UDP 直路径定路：绕过 TDC1/PreferTCP 调度直接走 UDP。 */
+	bool pin_udp = send_ctx_active && (active_send_ctx.mode == SEND_MODE_PIN_PATH || active_send_ctx.mode == SEND_MODE_REPLY_PATH)
 	               && active_send_ctx.pinned_path_id == MP_PATH_UDP_DIRECT;
 
 	/* 活跃 TDC1 数据通道建立后立即承载业务数据；握手仍走 meta 控制路径。

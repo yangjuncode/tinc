@@ -102,9 +102,13 @@ typedef struct mp_reorder_observer_t {
 
 typedef struct mp_node_state_t {
 	mp_path_state_t udp;            /* path_id 0：UDP direct 出向测量 */
+	mp_path_state_t tdc1[8];        /* path_id 2..9：TDC1 stream 0..7 出向测量 */
+	bool tdc1_init;                 /* path_id 初始化标记 */
 	mp_rx_channel_t rx_udp;         /* UDP direct 到达通道计数 */
+	mp_rx_channel_t rx_tdc1[8];     /* TDC1 stream 0..7 到达通道计数 */
 	uint32_t report_seq;            /* 本端 PATH_REPORT 序列 */
 	uint64_t last_probe_us;
+	uint64_t last_probe_tcp_us;
 	uint64_t last_report_us;
 	uint64_t last_data_tx_us;       /* 活跃判定：近 2s 有数据发送 */
 	mp_reorder_observer_t reorder;  /* 入向重排观测（本节点接收自该 peer 的方向） */
@@ -151,6 +155,13 @@ void multipath_periodic(void);
 
 /* 观测：dump 单节点测量状态到缓冲。 */
 int mp_dump_path(struct node_t *n, char *buf, int buflen);
+
+/* 到达路径范围（单线程事件循环内的短暂作用域）：datachannel 重新注入前
+   设置为本通道 path_id，UDP 接收保持默认 0。 */
+extern int mp_arrival_path_id;
+
+/* TDC1 通道（重）建立时调用：对应到达通道更换 rx_epoch 并从零计数（§6.2）。 */
+void mp_rx_channel_reset(struct node_t *peer, uint8_t path_id);
 
 /* §6.4 实验跨路径放行门槛：对端反馈新鲜（<=1.5s）且 verdict==OK 才返回 true。
    反馈缺失/过期/UNKNOWN/REQUIRE_SINGLE 一律退回单路径（必要条件，非充分）。 */

@@ -171,3 +171,54 @@ with Test("multipath disabled") as context:
 
 with Test("multipath experimental mode degrades") as context:
     test_mode_udp_experimental_degrades(context)
+
+
+def test_tdc1_probe_adapter(ctx: Test) -> None:
+    """TDC1 测量 adapter：DataChannel=yes 建立 direct 流后，PATH_PING 经 TDC1 流探测，
+    dump paths 应出现 tdc1-s0 行且 tx_probe 增长、RTT 有效。"""
+    foo = init_node(ctx, IP_A, "set DataChannel yes")
+    bar = init_node(ctx, IP_B, "set DataChannel yes")
+
+    foo.add_script(bar.script_up)
+    start_node(foo)
+    cmd.exchange(foo, bar)
+    bar.add_script(foo.script_up)
+    bar.cmd("add", "ConnectTo", foo.name)
+    start_node(bar)
+    foo[bar.script_up].wait()
+    bar[foo.script_up].wait()
+
+    assert ext.ping(IP_B, foo.name)
+
+    # 等 direct 数据通道建立。
+    deadline = time.monotonic() + 15.0
+    dc_out = ""
+    while time.monotonic() < deadline:
+        dc_out, _ = foo.cmd("dump", "datachannels")
+        if "direct" in dc_out and "active" in dc_out:
+            break
+        time.sleep(0.5)
+    else:
+        raise AssertionError(f"expected active direct datachannel, got: {dc_out!r}")
+
+    # TDC1 流探测 2/s：数秒内 tx_probe 应增长，且 RTT 经 PONG 测算有效。
+    deadline = time.monotonic() + 15.0
+    out = ""
+    while time.monotonic() < deadline:
+        out = dump_paths(foo)
+        if "tdc1-s0" in out:
+            try:
+                tx_str = out.split("tdc1-s0")[1].split("tx_probe=")[1].split()[0]
+                if int(tx_str) >= 3:
+                    break
+            except (IndexError, ValueError):
+                pass
+        time.sleep(0.5)
+    else:
+        raise AssertionError(f"expected tdc1-s0 probes in dump paths, got: {out!r}")
+
+    log.info("TDC1 probe adapter active: %s", out.strip())
+
+
+with Test("tdc1 probe adapter") as context:
+    test_tdc1_probe_adapter(context)

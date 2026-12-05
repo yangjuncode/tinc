@@ -10,6 +10,7 @@
 #include <time.h>
 
 #include "conf.h"
+#include "datachannel.h"
 #include "logger.h"
 #include <math.h>
 #include <string.h>
@@ -24,7 +25,55 @@
 
 extern unsigned replaywin; /* net_packet.c：重放窗口（字节数），rx_window = replaywin*8 */
 
+static mp_node_state_t *mp_state_ensure(node_t *n);
+static uint16_t mp_next_epoch(void);
+
 bool multipath_enabled = true;
+int mp_arrival_path_id = 0;   /* 到达路径作用域：0=UDP direct，2..9=TDC1 stream（dc 重新注入期间） */
+
+/* 出向路径状态按 path_id 查找。 */
+static mp_path_state_t *mp_path_by_id(mp_node_state_t *st, uint8_t path_id) {
+	if(path_id == MP_PATH_UDP_DIRECT) {
+		return &st->udp;
+	}
+
+	if(path_id >= MP_PATH_TDC1_BASE && path_id < MP_PATH_TDC1_BASE + 8) {
+		return &st->tdc1[path_id - MP_PATH_TDC1_BASE];
+	}
+
+	return NULL;
+}
+
+/* 到达通道按 path_id 查找。 */
+static mp_rx_channel_t *mp_rx_by_id(mp_node_state_t *st, uint8_t path_id) {
+	if(path_id == MP_PATH_UDP_DIRECT) {
+		return &st->rx_udp;
+	}
+
+	if(path_id >= MP_PATH_TDC1_BASE && path_id < MP_PATH_TDC1_BASE + 8) {
+		return &st->rx_tdc1[path_id - MP_PATH_TDC1_BASE];
+	}
+
+	return NULL;
+}
+
+/* TDC1 通道（重）建立：对应到达通道换 epoch 并清零（§6.2 重连对齐）。 */
+void mp_rx_channel_reset(node_t *peer, uint8_t path_id) {
+	if(!multipath_enabled || !peer) {
+		return;
+	}
+
+	mp_node_state_t *st = mp_state_ensure(peer);
+	mp_rx_channel_t *ch = mp_rx_by_id(st, path_id);
+
+	if(ch) {
+		ch->rx_epoch = mp_next_epoch();
+		ch->rx_probe = 0;
+		ch->rx_unique = 0;
+		ch->rx_bytes = 0;
+		ch->rx_dup = 0;
+	}
+}
 int udp_loss_high = 5;
 int udp_loss_low = 1;
 int udp_min_rate = 16384;
@@ -66,6 +115,14 @@ static mp_node_state_t *mp_state_ensure(node_t *n) {
 		st->udp.srtt_us = 100000;   /* 冷启动默认 100ms（设计 §6.2） */
 		st->rx_udp.rx_epoch = mp_next_epoch();
 		st->report_seq = 0;
+
+		for(int i = 0; i < 8; i++) {
+			st->tdc1[i].path_id = MP_PATH_TDC1_BASE + i;
+			st->tdc1[i].srtt_us = 100000;
+			st->rx_tdc1[i].rx_epoch = mp_next_epoch();
+		}
+
+		st->tdc1_init = true;
 	}
 
 	return mp_state(n);
@@ -111,17 +168,22 @@ void mp_rx_count(node_t *from, bool is_probe, bool is_dup, size_t bytes) {
 	}
 
 	mp_node_state_t *st = mp_state_ensure(from);
+	mp_rx_channel_t *ch = mp_rx_by_id(st, (uint8_t)mp_arrival_path_id);
+
+	if(!ch) {
+		ch = &st->rx_udp;
+	}
 
 	if(is_dup) {
-		st->rx_udp.rx_dup++;
+		ch->rx_dup++;
 		return;
 	}
 
 	if(is_probe) {
-		st->rx_udp.rx_probe++;
+		ch->rx_probe++;
 	} else {
-		st->rx_udp.rx_unique++;
-		st->rx_udp.rx_bytes += (uint32_t)bytes;
+		ch->rx_unique++;
+		ch->rx_bytes += (uint32_t)bytes;
 	}
 }
 
@@ -132,9 +194,7 @@ static bool mp_node_capable(node_t *n) {
 	       && ((n->options | n->cap_confirmed_mask) & OPTION_MULTIPATH);
 }
 
-static void mp_send_ping(node_t *n, mp_node_state_t *st) {
-	mp_path_state_t *p = &st->udp;
-
+static void mp_send_ping(node_t *n, mp_path_state_t *p) {
 	pathctl_message_t msg = {
 		.subtype = PATHCTL_PATH_PING,
 		.has_path_ping = true,
@@ -200,11 +260,12 @@ void mp_handle_ping(node_t *from, uint8_t path_id, uint16_t seq, uint64_t tx_tim
 		return;
 	}
 
-	/* PONG 同样固定走 UDP direct 反向路径；is_ping=false 不增 tx_probe。 */
+	/* PONG 按到达路径反向回复（§6.2 回复 adapter 语义）；
+	   该一次性回复句柄不注册测量表、不分配本地 path_id、不增 tx_probe。 */
 	send_ctx_t ctx = {
-		.mode = SEND_MODE_PIN_PATH,
+		.mode = SEND_MODE_REPLY_PATH,
 		.is_ping = false,
-		.pinned_path_id = MP_PATH_UDP_DIRECT,
+		.pinned_path_id = (uint8_t)mp_arrival_path_id,
 	};
 	send_sptps_record_ctx(from, PKT_CTRL, wire, (uint16_t)len, &ctx);
 }
@@ -216,11 +277,16 @@ void mp_handle_pong(node_t *from, uint8_t path_id, uint16_t seq, uint64_t echo_t
 
 	mp_node_state_t *st = mp_state(from);
 
-	if(!st || path_id != MP_PATH_UDP_DIRECT) {
+	if(!st) {
 		return;
 	}
 
-	mp_path_state_t *p = &st->udp;
+	mp_path_state_t *p = mp_path_by_id(st, path_id);
+
+	if(!p) {
+		return;
+	}
+
 	unsigned int slot = seq % 64;
 
 	/* 仅 (path_id, seq) 精确匹配且 echo 一致才接受（设计 §6.2）。 */
@@ -546,6 +612,24 @@ static void mp_send_report(node_t *n, mp_node_state_t *st) {
 		.rx_dup = st->rx_udp.rx_dup,
 	};
 
+	/* TDC1 流到达通道：有任何计数活动的流一并上报。 */
+	for(int i = 0; i < 8 && msg.report_count < PATHCTL_MAX_REPORT_PATHS; i++) {
+		mp_rx_channel_t *ch = &st->rx_tdc1[i];
+
+		if(!ch->rx_probe && !ch->rx_unique && !ch->rx_bytes && !ch->rx_dup) {
+			continue;
+		}
+
+		msg.report_entries[msg.report_count++] = (pathctl_path_report_entry_t) {
+			.path_id = (uint8_t)(MP_PATH_TDC1_BASE + i),
+			.rx_epoch = ch->rx_epoch,
+			.rx_probe = ch->rx_probe,
+			.rx_unique = ch->rx_unique,
+			.rx_bytes = ch->rx_bytes,
+			.rx_dup = ch->rx_dup,
+		};
+	}
+
 	/* §6.4：REORDER 反馈与承载 REPORT 同 report_seq（接收方据此校验一致性）。 */
 	mp_reorder_observer_t *ob = &st->reorder;
 	uint64_t nowus = mp_now_us();
@@ -581,21 +665,25 @@ void mp_handle_report(node_t *from, const void *vmsg) {
 
 	const pathctl_message_t *msg = vmsg;
 	mp_node_state_t *st = mp_state_ensure(from);
-	mp_path_state_t *p = &st->udp;
+	mp_path_state_t *upath = &st->udp;
 
 	/* 同会话乱序报告过滤；会话重建时 last_report_seq 已清零。 */
-	if(msg->report_seq <= p->last_report_seq && p->last_report_seq) {
+	if(msg->report_seq <= upath->last_report_seq && upath->last_report_seq) {
 		return;
 	}
 
-	p->last_report_seq = msg->report_seq;
+	upath->last_report_seq = msg->report_seq;
 
 	for(unsigned int i = 0; i < msg->report_count; i++) {
 		const pathctl_path_report_entry_t *rep = &msg->report_entries[i];
+		mp_path_state_t *p = mp_path_by_id(st, rep->path_id);
 
-		if(rep->path_id != MP_PATH_UDP_DIRECT) {
+		if(!p) {
 			continue;
 		}
+
+		bool is_udp = rep->path_id == MP_PATH_UDP_DIRECT;
+		(void)is_udp;
 
 		/* epoch 变化：到达通道重建，重对齐基线并跳过本次样本。 */
 		if(rep->rx_epoch != p->last_rx_epoch) {
@@ -665,11 +753,13 @@ void mp_handle_report(node_t *from, const void *vmsg) {
 		uint64_t rate = (uint64_t)(d_rx_bytes * 2);
 		p->delivered_rate = p->delivered_rate ? (p->delivered_rate * 3 + rate) / 4 : rate;
 
-		/* §6.3 AIMD 按报告周期驱动。 */
-		uint64_t now = mp_now_us();
-		uint64_t dt = p->last_aimd_us ? now - p->last_aimd_us : 500000;
-		p->last_aimd_us = now;
-		mp_aimd_update(p, dt);
+		/* §6.3 AIMD 按报告周期驱动（仅 UDP 直路径做速率控制）。 */
+		if(is_udp) {
+			uint64_t now = mp_now_us();
+			uint64_t dt = p->last_aimd_us ? now - p->last_aimd_us : 500000;
+			p->last_aimd_us = now;
+			mp_aimd_update(p, dt);
+		}
 	}
 
 	/* §6.4 REORDER 反馈：report_seq 必须匹配承载 REPORT，否则忽略。 */
@@ -700,7 +790,19 @@ void multipath_periodic(void) {
 
 		if(now - st->last_probe_us >= probe_interval) {
 			st->last_probe_us = now;
-			mp_send_ping(n, st);
+			mp_send_ping(n, &st->udp);
+		}
+
+		/* TDC1 流探测：活跃流每路 2/s（设计 §6.2：TCP 路径 2 次/秒）。 */
+		if(now - st->last_probe_tcp_us >= 500000) {
+			st->last_probe_tcp_us = now;
+			unsigned int mask = datachannel_active_stream_mask(n);
+
+			for(int i = 0; i < 8; i++) {
+				if(mask & (1u << i)) {
+					mp_send_ping(n, &st->tdc1[i]);
+				}
+			}
 		}
 
 		if(now - st->last_report_us >= 500000) {
@@ -718,14 +820,30 @@ int mp_dump_path(node_t *n, char *buf, int buflen) {
 	}
 
 	mp_path_state_t *p = &st->udp;
-	return snprintf(buf, (size_t)buflen,
-	                "udp-direct path_id=%u tx_probe=%u rtt=%.1fms loss1s=%s%.1f%% loss4s=%s%.1f%% rate=%luB/s rx_epoch=%u limit=%s degraded=%u verdict=%u rxwin=%u",
-	                p->path_id, p->tx_probe, p->srtt_us / 1000.0,
-	                p->loss_1s_valid ? "" : "n/a:", p->loss_1s * 100,
-	                p->loss_4s_valid ? "" : "n/a:", p->loss_4s * 100,
-	                (unsigned long)p->delivered_rate, st->rx_udp.rx_epoch,
-	                p->rate_limit ? "on" : "off", p->degraded ? 1 : 0,
-	                st->peer_verdict_us ? st->peer_verdict : 0, st->peer_rx_window);
+	int len = snprintf(buf, (size_t)buflen,
+	                   "udp-direct path_id=%u tx_probe=%u rtt=%.1fms loss1s=%s%.1f%% loss4s=%s%.1f%% rate=%luB/s rx_epoch=%u limit=%s degraded=%u verdict=%u rxwin=%u",
+	                   p->path_id, p->tx_probe, p->srtt_us / 1000.0,
+	                   p->loss_1s_valid ? "" : "n/a:", p->loss_1s * 100,
+	                   p->loss_4s_valid ? "" : "n/a:", p->loss_4s * 100,
+	                   (unsigned long)p->delivered_rate, st->rx_udp.rx_epoch,
+	                   p->rate_limit ? "on" : "off", p->degraded ? 1 : 0,
+	                   st->peer_verdict_us ? st->peer_verdict : 0, st->peer_rx_window);
+
+	/* 有探测活动的 TDC1 流路径追加一行一条。 */
+	for(int i = 0; i < 8 && len < buflen - 80; i++) {
+		mp_path_state_t *tp = &st->tdc1[i];
+
+		if(!tp->tx_probe && !tp->report_seen) {
+			continue;
+		}
+
+		len += snprintf(buf + len, (size_t)(buflen - len),
+		                " | tdc1-s%d path_id=%u tx_probe=%u rtt=%.1fms loss4s=%s%.1f%%",
+		                i, tp->path_id, tp->tx_probe, tp->srtt_us / 1000.0,
+		                tp->loss_4s_valid ? "" : "n/a:", tp->loss_4s * 100);
+	}
+
+	return len;
 }
 
 void multipath_init(void) {
