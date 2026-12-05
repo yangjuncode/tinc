@@ -106,6 +106,7 @@ typedef struct vpn_packet_t {
 #define PKT_COMPRESSED 1
 #define PKT_MAC 2
 #define PKT_PROBE 4
+#define PKT_CTRL 8
 
 typedef struct listen_socket_t {
 	io_t tcp;
@@ -117,6 +118,30 @@ typedef struct listen_socket_t {
 
 #include "conf.h"
 #include "list.h"
+
+struct datachannel_t;
+typedef struct reverse_path_t reverse_path_t;
+
+struct node_t;
+
+typedef enum send_mode_t {
+	SEND_MODE_NORMAL = 0,
+	SEND_MODE_FORCE_META_TCP,
+	SEND_MODE_PIN_PATH,
+	SEND_MODE_REPLY_PATH,
+} send_mode_t;
+
+typedef struct send_ctx_t {
+	send_mode_t mode;
+	uint32_t flow_hash;
+	bool is_critical;
+	bool is_ping;
+	struct datachannel_t *pinned;
+	reverse_path_t *reply;
+	uint16_t orig_len;
+} send_ctx_t;
+
+extern bool send_sptps_record_ctx(struct node_t *to, uint8_t type, const void *data, uint16_t len, const send_ctx_t *ctx);
 
 typedef struct outgoing_t {
 	struct node_t *node;

@@ -39,6 +39,7 @@ if os_name == 'linux'
     'bind_address.py',
     'compression_test.py',
     'datachannel.py',
+    'tcp_punch.py',
     'device_raw_socket.py',
     'device_tap.py',
     'ns_ping.py',

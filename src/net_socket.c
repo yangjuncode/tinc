@@ -26,6 +26,7 @@
 #include "conf.h"
 #include "connection.h"
 #include "datachannel.h"
+#include "tcppunch.h"
 #include "crypto.h"
 #include "list.h"
 #include "logger.h"
@@ -142,19 +143,66 @@ static bool bind_to_interface(int sd) {
 	return true;
 }
 
+static void sockaddr_set_port(sockaddr_t *sa, uint16_t port) {
+	if(sa->sa.sa_family == AF_INET) {
+		sa->in.sin_port = htons(port);
+	} else if(sa->sa.sa_family == AF_INET6) {
+		sa->in6.sin6_port = htons(port);
+	}
+}
+
+static uint16_t sockaddr_get_port(const sockaddr_t *sa) {
+	if(sa->sa.sa_family == AF_INET) {
+		return ntohs(sa->in.sin_port);
+	}
+
+	if(sa->sa.sa_family == AF_INET6) {
+		return ntohs(sa->in6.sin6_port);
+	}
+
+	return 0;
+}
+
+static bool bind_outgoing_sa(connection_t *c, sockaddr_t *sa, uint16_t port) {
+	sockaddr_set_port(sa, port);
+
+	if(bind(c->socket, &sa->sa, SALEN(sa->sa))) {
+		logger(DEBUG_CONNECTIONS, LOG_WARNING, "Can't bind outgoing socket to port %u: %s", port, sockstrerror(sockerrno));
+		return false;
+	}
+
+	return true;
+}
+
 static bool bind_to_address(connection_t *c) {
 	int s = -1;
+	unsigned int bindto_matches = 0;
 
-	for(int i = 0; i < listen_sockets && listen_socket[i].bindto; i++) {
-		if(listen_socket[i].sa.sa.sa_family != c->address.sa.sa_family) {
+	/* BindToAddress 仍保持原有语义：只有唯一匹配时才限定出站源地址。 */
+	for(int i = 0; i < listen_sockets; i++) {
+		if(!listen_socket[i].bindto || listen_socket[i].sa.sa.sa_family != c->address.sa.sa_family) {
 			continue;
 		}
 
-		if(s >= 0) {
+		bindto_matches++;
+		s = i;
+	}
+
+	if(bindto_matches > 1) {
+		return false;
+	}
+
+	if(!bindto_matches) {
+		if(!tcppunch_enabled()) {
 			return false;
 		}
 
-		s = i;
+		for(int i = 0; i < listen_sockets; i++) {
+			if(listen_socket[i].sa.sa.sa_family == c->address.sa.sa_family) {
+				s = i;
+				break;
+			}
+		}
 	}
 
 	if(s < 0) {
@@ -162,19 +210,34 @@ static bool bind_to_address(connection_t *c) {
 	}
 
 	sockaddr_t sa = listen_socket[s].sa;
+	sockaddr_t actual;
+	socklen_t actual_len = sizeof(actual);
+	uint16_t shared_port = 0;
 
-	if(sa.sa.sa_family == AF_INET) {
-		sa.in.sin_port = 0;
-	} else if(sa.sa.sa_family == AF_INET6) {
-		sa.in6.sin6_port = 0;
+	if(!getsockname(listen_socket[s].tcp.fd, &actual.sa, &actual_len)) {
+		shared_port = sockaddr_get_port(&actual);
 	}
 
-	if(bind(c->socket, &sa.sa, SALEN(sa.sa))) {
-		logger(DEBUG_CONNECTIONS, LOG_WARNING, "Can't bind outgoing socket: %s", sockstrerror(sockerrno));
-		return false;
+	if(!shared_port) {
+		shared_port = sockaddr_get_port(&sa);
 	}
 
-	return true;
+	if(tcppunch_enabled()) {
+		int option = 1;
+		setsockopt(c->socket, SOL_SOCKET, SO_REUSEADDR, (void *)&option, sizeof(option));
+#ifdef SO_REUSEPORT
+		setsockopt(c->socket, SOL_SOCKET, SO_REUSEPORT, (void *)&option, sizeof(option));
+#endif
+
+		if(bind_outgoing_sa(c, &sa, shared_port)) {
+			return true;
+		}
+
+		logger(DEBUG_CONNECTIONS, LOG_WARNING, "Falling back to ephemeral TCP source port for %s (%s)", c->name, c->hostname);
+	}
+
+	/* 固定端口绑定失败只允许降级为临时端口，不能影响正常 meta 连接。 */
+	return bind_outgoing_sa(c, &sa, 0);
 }
 
 static bool try_bind(int nfd, const sockaddr_t *sa, const char *type) {
@@ -209,6 +272,9 @@ int setup_listen_socket(const sockaddr_t *sa) {
 
 	option = 1;
 	setsockopt(nfd, SOL_SOCKET, SO_REUSEADDR, (void *)&option, sizeof(option));
+#ifdef SO_REUSEPORT
+	setsockopt(nfd, SOL_SOCKET, SO_REUSEPORT, (void *)&option, sizeof(option));
+#endif
 
 #if defined(IPV6_V6ONLY)
 
@@ -749,7 +815,7 @@ void handle_new_meta_connection(void *data, int flags) {
 
 	sockaddrunmap(&sa);
 
-	if(!is_local_connection(&sa) && check_tarpit(&sa, fd)) {
+	if(!is_local_connection(&sa) && !tcppunch_tarpit_allow(&sa) && check_tarpit(&sa, fd)) {
 		return;
 	}
 

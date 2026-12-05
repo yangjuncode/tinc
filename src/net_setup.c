@@ -30,6 +30,7 @@
 #include "control.h"
 #include "crypto.h"
 #include "datachannel.h"
+#include "tcppunch.h"
 #include "device.h"
 #include "digest.h"
 #include "ecdsa.h"
@@ -571,6 +572,7 @@ bool setup_myself_reloadable(void) {
 
 	read_invitation_key();
 	datachannel_reload_config();
+	tcppunch_reload_config();
 
 	return true;
 }
@@ -1239,6 +1241,7 @@ bool setup_network(void) {
 	init_connections();
 	init_subnets();
 	datachannel_init();
+	tcppunch_init();
 
 	if(get_config_int(lookup_config(&config_tree, "PingInterval"), &pinginterval)) {
 		if(pinginterval < 1) {
@@ -1298,6 +1301,7 @@ void close_network_connections(void) {
 
 	list_empty_list(&outgoing_list);
 	datachannel_exit();
+	tcppunch_exit();
 
 	if(myself && myself->connection) {
 		subnet_update(myself, NULL, false);

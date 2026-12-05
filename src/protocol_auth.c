@@ -45,6 +45,7 @@
 #include "random.h"
 #include "compression.h"
 #include "proxy.h"
+#include "tcppunch.h"
 #include "address_cache.h"
 
 #include "ed25519/sha512.h"
@@ -865,7 +866,15 @@ bool send_ack(connection_t *c) {
 		get_config_int(lookup_config(&config_tree, "Weight"), &c->estimated_weight);
 	}
 
-	uint32_t cap_options = datachannel_node_enabled(NULL) ? OPTION_DATACHANNEL : 0;
+	uint32_t cap_options = 0;
+
+	if(datachannel_node_enabled(NULL)) {
+		cap_options |= OPTION_DATACHANNEL;
+	}
+
+	if(tcppunch_enabled()) {
+		cap_options |= OPTION_TCPPUNCH;
+	}
 	return send_request(c, "%d %s %d %x", ACK, myport.udp, c->estimated_weight, (c->options & 0xffffff) | cap_options | (experimental ? (PROT_MINOR << 24) : 0));
 }
 
@@ -1067,6 +1076,7 @@ bool ack_h(connection_t *c, const char *request) {
 	/* Run MST and SSSP algorithms */
 
 	graph();
+	tcppunch_meta_connected(c);
 	datachannel_peer_connected(n);
 
 	return true;

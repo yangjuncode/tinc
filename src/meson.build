@@ -151,6 +151,8 @@ src_tincd = [
   'conf_net.c',
   'connection.c',
   'datachannel.c',
+  'pathctl.c',
+  'tcppunch.c',
   'control.c',
   'dummy_device.c',
   'edge.c',

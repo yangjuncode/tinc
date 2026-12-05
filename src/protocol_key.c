@@ -239,6 +239,14 @@ static bool req_key_ext_h(connection_t *c, const char *request, node_t *from, no
 		}
 
 		if(from->sptps.label) {
+			/* 同时发起密钥交换会导致双方均重启为响应方而死锁。
+			   按节点名字典序裁决：握手未完成时，名字较小方保持发起方会话，
+			   忽略对方的 REQ_KEY；名字较大方按原逻辑重启为响应方。 */
+			if(from->sptps.initiator && !from->status.validkey && strcmp(myself->name, from->name) < 0) {
+				logger(DEBUG_PROTOCOL, LOG_DEBUG, "Ignoring simultaneous REQ_KEY from %s: our initiator session wins by name order", from->name);
+				return true;
+			}
+
 			logger(DEBUG_ALWAYS, LOG_DEBUG, "Got REQ_KEY from %s while we already started a SPTPS session!", from->name);
 		}
 
@@ -264,6 +272,26 @@ static bool req_key_ext_h(connection_t *c, const char *request, node_t *from, no
 		sptps_start(&from->sptps, from, false, true, myself->connection->ecdsa, from->ecdsa, label, labellen, send_sptps_data_myself, receive_sptps_record);
 		sptps_receive_data(&from->sptps, buf, len);
 		send_mtu_info(myself, from, MTU);
+		return true;
+	}
+
+	case SPTPS_CTRL: {
+		char buf[MAX_STRING_SIZE];
+		size_t len = 0;
+
+		if(sscanf(request, "%*d %*s %*s %*d " MAX_STRING, buf) == 1) {
+			len = b64decode_tinc(buf, buf, strlen(buf));
+		}
+
+		if(!len || len > 1221) {
+			logger(DEBUG_ALWAYS, LOG_ERR, "Got bad %s from %s (%s): %s", "SPTPS_CTRL", from->name, from->hostname, "invalid control datagram");
+			return true;
+		}
+
+		if(!sptps_receive_data(&from->sptps, buf, len)) {
+			logger(DEBUG_PROTOCOL, LOG_WARNING, "Failed to decode SPTPS control datagram from %s (%s)", from->name, from->hostname);
+		}
+
 		return true;
 	}
 

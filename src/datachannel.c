@@ -22,6 +22,7 @@
 #include <inttypes.h>
 
 #include "datachannel.h"
+#include "tcppunch.h"
 #include "conf.h"
 #include "control_common.h"
 #include "logger.h"
@@ -223,6 +224,10 @@ static bool same_node_id(const node_id_t *a, const node_id_t *b) {
 	return a && b && !memcmp(a, b, sizeof(node_id_t));
 }
 
+bool tdc1_punch_sptps_initiator(const char *self_name, const char *peer_name) {
+	return self_name && peer_name && strcmp(self_name, peer_name) < 0;
+}
+
 bool tdc1_frame_direction_valid(datachannel_role_t role, const node_id_t *peer_id, const node_id_t *self_id, const node_id_t *to_id, const node_id_t *from_id, bool from_known, bool from_reachable, bool allow_transit) {
 	switch(role) {
 	case DC_ROLE_DIRECT:
@@ -262,6 +267,9 @@ typedef struct datachannel_t {
 	dc_state_t state;
 	unsigned int stream_idx;
 	uint64_t session_id;
+	uint64_t preamble_order;
+	bool punch_initiator_known;
+	bool punch_initiator_myself;
 	node_id_t peer_id;
 	char peer_name[TDC1_NAME_MAX];
 	node_t *peer;
@@ -286,6 +294,7 @@ typedef struct datachannel_t {
 } datachannel_t;
 
 static list_t *datachannel_list;
+static uint64_t datachannel_preamble_sequence;
 static bool datachannel_initialized;
 static bool datachannel_shutdown;
 static int datachannel_mode_global = 2; /* 0=no, 1=yes, 2=auto */
@@ -296,6 +305,7 @@ static bool datachannel_allow_transit = false;
 static bool datachannel_tcp_keepalive = true;
 static char *datachannel_tcp_congestion;
 static bool dc_in_timeout_callback;
+static unsigned int dc_io_depth;
 static bool dc_suppress_trunk_retry;
 static timeout_t datachannel_reaper_timeout;
 
@@ -498,6 +508,37 @@ static void dc_schedule_trunk_retry(node_t *peer) {
 	timeout_add(&peer->datachannel_retry, dc_retry_callback, peer, &tv);
 }
 
+static bool dc_abnormal_close_needs_rst(const datachannel_t *dc, const char *reason) {
+	if(!dc || dc->role != DC_ROLE_DIRECT || !dc->session_id || !reason) {
+		return false;
+	}
+
+	/* 打洞固定四元组异常关闭时用 RST 立即释放，避免 60 秒 TIME_WAIT。
+	   正常退流、冲突裁决与对端 FIN 不属于该例外。 */
+	return strstr(reason, "timeout") || strstr(reason, "authentication failed") || strstr(reason, "write error");
+}
+
+static void dc_close_socket(datachannel_t *dc, bool reset) {
+	if(dc->socket < 0) {
+		return;
+	}
+
+#ifdef SO_LINGER
+	if(reset) {
+		struct linger linger = {
+			.l_onoff = 1,
+			.l_linger = 0,
+		};
+		setsockopt(dc->socket, SOL_SOCKET, SO_LINGER, (void *)&linger, sizeof(linger));
+	}
+#else
+	(void)reset;
+#endif
+
+	closesocket(dc->socket);
+	dc->socket = -1;
+}
+
 static void dc_close(datachannel_t *dc, const char *reason) {
 	if(!dc) {
 		return;
@@ -506,16 +547,12 @@ static void dc_close(datachannel_t *dc, const char *reason) {
 	/* tinc 的 timeout_execute() 会在回调返回后继续访问当前 timeout_t。
 	   因此 timeout 回调不能直接释放包含该 timeout_t 的 datachannel_t；
 	   先关闭 fd/摘除 IO 并标记，随后由 periodic 回收。 */
-	if(dc_in_timeout_callback) {
+	if(dc_in_timeout_callback || dc_io_depth) {
 		dc->close_pending = true;
 		dc->close_reason = reason;
 		io_del(&dc->io);
 
-		if(dc->socket >= 0) {
-			closesocket(dc->socket);
-			dc->socket = -1;
-		}
-
+		dc_close_socket(dc, dc_abnormal_close_needs_rst(dc, reason));
 		dc_schedule_reaper();
 		return;
 	}
@@ -526,6 +563,11 @@ static void dc_close(datachannel_t *dc, const char *reason) {
 
 	node_t *peer = dc->peer;
 	bool retry = dc->outgoing && dc->role == DC_ROLE_TRUNK_CLIENT && !datachannel_shutdown && !dc_suppress_trunk_retry;
+
+	if(dc_abnormal_close_needs_rst(dc, reason)) {
+		dc_close_socket(dc, true);
+	}
+
 	list_delete(datachannel_list, dc);
 
 	if(retry && peer && peer->connection && datachannel_node_enabled(peer)) {
@@ -744,15 +786,53 @@ static bool dc_receive_record(void *handle, uint8_t type, const void *data, uint
 	datachannel_t *dc = handle;
 
 	if(type == SPTPS_HANDSHAKE && !data && !len) {
+		bool keep_new_channel = true;
+
 		for list_each(datachannel_t, other, datachannel_list) {
-			if(other != dc && !other->close_pending && !other->write_error && other->state == DC_ACTIVE && other->peer == dc->peer && other->role == dc->role && other->stream_idx == dc->stream_idx) {
-				dc->state = DC_ACTIVE;
-				dc_defer_close(dc, "duplicate active data channel");
-				return true;
+			if(other == dc || other->close_pending || other->write_error || other->state != DC_ACTIVE || other->peer != dc->peer || other->role != dc->role || other->stream_idx != dc->stream_idx) {
+				continue;
 			}
+
+			if(dc->role == DC_ROLE_DIRECT && dc->session_id && other->session_id) {
+				if(dc->session_id != other->session_id) {
+					bool new_wins;
+
+					if(dc->punch_initiator_known && other->punch_initiator_known) {
+						const char *new_initiator = dc->punch_initiator_myself ? myself->name : dc->peer_name;
+						const char *old_initiator = other->punch_initiator_myself ? myself->name : dc->peer_name;
+						new_wins = tcppunch_session_order_wins(new_initiator, dc->session_id, old_initiator, other->session_id);
+					} else {
+						new_wins = tcppunch_session_wins_for_peer(dc->peer, dc->session_id, other->session_id);
+					}
+
+					if(new_wins) {
+						dc_defer_close(other, "punch session lost deterministic conflict");
+						continue;
+					}
+				} else if(tdc1_punch_sptps_initiator(myself->name, dc->peer_name)) {
+					/* 同一打洞会话的重复 TCP 连接由名字较小方单边裁决：
+					   保留最先完成 TDC1 交换的连接。 */
+					if(dc->preamble_order && other->preamble_order && dc->preamble_order < other->preamble_order) {
+						dc_defer_close(other, "later duplicate punch connection lost tie-break");
+						continue;
+					}
+				} else {
+					/* 名字较大方不主动关闭同会话重复连接；等待名字较小方选择。 */
+					continue;
+				}
+			}
+
+			keep_new_channel = false;
+			break;
 		}
 
 		dc->state = DC_ACTIVE;
+
+		if(!keep_new_channel) {
+			dc_defer_close(dc, "duplicate active data channel");
+			return true;
+		}
+
 		dc->established = now.tv_sec;
 		dc->last_rx = now.tv_sec;
 		dc->deadline = 0;
@@ -764,6 +844,11 @@ static bool dc_receive_record(void *handle, uint8_t type, const void *data, uint
 		}
 
 		logger(DEBUG_CONNECTIONS, LOG_INFO, "Established %s data channel with %s", dc_mode_name(dc->role), dc->peer_name);
+
+		if(dc->role == DC_ROLE_DIRECT && dc->session_id && dc->peer) {
+			tcppunch_channel_active(dc->peer, dc->session_id, dc->stream_idx);
+		}
+
 		return true;
 	}
 
@@ -786,8 +871,27 @@ static bool dc_validate_peer_preamble(datachannel_t *dc, const tdc1_preamble_t *
 
 	tdc1_mode_t expected_mode = dc->role == DC_ROLE_DIRECT ? TDC1_MODE_DIRECT : TDC1_MODE_TRUNK;
 
-	if(p->mode != expected_mode || p->session_id != dc->session_id || p->stream_idx != dc->stream_idx) {
+	if(p->mode != expected_mode || p->stream_idx != dc->stream_idx) {
 		return false;
+	}
+
+	/* 非零 session 只允许属于当前打洞会话；被动侧在验证通过后采用对端 session。 */
+	if(p->session_id) {
+		if(!dc->peer || !tcppunch_validate_punch_session(dc->peer, p->session_id, p->stream_idx)) {
+			return false;
+		}
+
+		if(!dc->outgoing && dc->session_id == 0) {
+			dc->session_id = p->session_id;
+		}
+	}
+
+	if(p->session_id != dc->session_id) {
+		return false;
+	}
+
+	if(p->session_id) {
+		dc->punch_initiator_known = tcppunch_session_initiator_is_myself(dc->peer, p->session_id, p->stream_idx, &dc->punch_initiator_myself);
 	}
 
 	if(strcmp(p->to_name, myself->name) || strcmp(p->from_name, dc->peer_name)) {
@@ -814,7 +918,7 @@ static bool dc_start_sptps(datachannel_t *dc) {
 		return false;
 	}
 
-	bool initiator = dc->outgoing;
+	bool initiator = dc->session_id ? tdc1_punch_sptps_initiator(myself->name, dc->peer_name) : dc->outgoing;
 	char label[512];
 	dc_make_label(dc, initiator, label, sizeof(label));
 
@@ -855,9 +959,33 @@ static bool dc_process_preamble_bytes(datachannel_t *dc) {
 
 	tdc1_preamble_t preamble;
 
-	if(!tdc1_parse_preamble(base, line_len, &preamble) || !dc_validate_peer_preamble(dc, &preamble)) {
+	if(!tdc1_parse_preamble(base, line_len, &preamble)) {
+		dc_close(dc, "malformed TDC1 preamble");
+		return false;
+	}
+
+	if(!dc_validate_peer_preamble(dc, &preamble)) {
+		logger(DEBUG_PROTOCOL, LOG_DEBUG, "Rejecting TDC1 preamble from %s mode %d session %llx stream %u localstate %d role %d", preamble.from_name, preamble.mode, (unsigned long long)preamble.session_id, preamble.stream_idx, dc->state, dc->role);
 		dc_close(dc, "invalid TDC1 preamble");
 		return false;
+	}
+
+	if(dc->role == DC_ROLE_DIRECT && dc->session_id) {
+		dc->preamble_order = ++datachannel_preamble_sequence;
+
+		if(tdc1_punch_sptps_initiator(myself->name, dc->peer_name)) {
+			for list_each(datachannel_t, other, datachannel_list) {
+				if(other == dc || other->close_pending || other->write_error || other->peer != dc->peer ||
+				                other->role != DC_ROLE_DIRECT || other->stream_idx != dc->stream_idx ||
+				                other->session_id != dc->session_id || !other->preamble_order) {
+					continue;
+				}
+
+				logger(DEBUG_CONNECTIONS, LOG_DEBUG, "Closing later duplicate punch connection to %s session %llx", dc->peer_name, (unsigned long long)dc->session_id);
+				dc_close(dc, "duplicate punch connection lost tie-break");
+				return false;
+			}
+		}
 	}
 
 	/* 合法 TDC1 前导行本身也是对端支持数据通道能力的独立确认。 */
@@ -1059,9 +1187,7 @@ static void dc_process_input(datachannel_t *dc) {
 	}
 }
 
-static void dc_handle_io(void *data, int flags) {
-	datachannel_t *dc = data;
-
+static void dc_handle_io_inner(datachannel_t *dc, int flags) {
 	if(dc->state == DC_CONNECTING) {
 		if(send(dc->socket, NULL, 0, 0) != 0) {
 			if(sockwouldblock(sockerrno)) {
@@ -1081,6 +1207,7 @@ static void dc_handle_io(void *data, int flags) {
 			return;
 		}
 
+		logger(DEBUG_CONNECTIONS, LOG_DEBUG, "Data channel socket to %s connected, sending TDC1 preamble", dc->peer_name);
 		dc->state = DC_WAIT_RESPONSE;
 		dc->deadline = now.tv_sec + 5;
 		struct timeval tv = {5, 0};
@@ -1130,6 +1257,15 @@ static void dc_handle_io(void *data, int flags) {
 	}
 
 	dc_update_io(dc);
+}
+
+/* tinc 的 IO 事件循环在回调返回后不再访问 io 节点，但本函数的调用链会在
+   dc_close 之后继续读取 datachannel_t；因此回调期间关闭一律延迟到 reaper。 */
+static void dc_handle_io(void *data, int flags) {
+	datachannel_t *dc = data;
+	dc_io_depth++;
+	dc_handle_io_inner(dc, flags);
+	dc_io_depth--;
 }
 
 static datachannel_t *dc_find(node_t *peer, datachannel_role_t role, unsigned int stream_idx, bool active_only) {
@@ -1207,6 +1343,40 @@ static void dc_start_peer(node_t *peer, datachannel_role_t role) {
 	io_add(&dc->io, dc_handle_io, dc, fd, IO_READ | IO_WRITE);
 
 	logger(DEBUG_CONNECTIONS, LOG_INFO, "Trying to establish %s data channel to %s", dc_mode_name(role), peer->name);
+}
+
+bool datachannel_adopt_punched(node_t *peer, uint64_t session_id, unsigned int stream_idx, int fd) {
+	if(!peer || !session_id || stream_idx != 0 || fd < 0 || datachannel_shutdown || !datachannel_node_enabled(peer)) {
+		if(fd >= 0) {
+			closesocket(fd);
+		}
+
+		return false;
+	}
+
+	if(!peer->ecdsa && !node_read_ecdsa_public_key(peer)) {
+		closesocket(fd);
+		return false;
+	}
+
+	dc_configure_socket(fd);
+
+	datachannel_t *dc = dc_alloc();
+	dc->socket = fd;
+	dc->outgoing = true;
+	dc->role = DC_ROLE_DIRECT;
+	dc->state = DC_CONNECTING;
+	dc->stream_idx = stream_idx;
+	dc->session_id = session_id;
+	dc->punch_initiator_known = tcppunch_session_initiator_is_myself(peer, session_id, stream_idx, &dc->punch_initiator_myself);
+	dc->peer = peer;
+	dc->peer_key = peer->ecdsa;
+	dc->peer_id = peer->id;
+	dc_copy_name(dc->peer_name, sizeof(dc->peer_name), peer->name);
+	dc->deadline = now.tv_sec + 5;
+	io_add(&dc->io, dc_handle_io, dc, fd, IO_READ | IO_WRITE);
+	logger(DEBUG_CONNECTIONS, LOG_DEBUG, "Adopted punched data channel socket for %s session %llx", peer->name, (unsigned long long)session_id);
+	return true;
 }
 
 static bool dc_validate_accepted_peer(datachannel_t *dc, const char *name) {
@@ -1346,6 +1516,43 @@ static datachannel_t *dc_find_path(node_t *to) {
 	}
 
 	return dc;
+}
+
+void datachannel_abort_punch_incomplete(node_t *peer, uint64_t session_id, unsigned int stream_idx) {
+	if(!datachannel_list) {
+		return;
+	}
+
+	for list_each(datachannel_t, dc, datachannel_list) {
+		if(dc->close_pending || dc->write_error || dc->peer != peer || dc->role != DC_ROLE_DIRECT ||
+		                dc->session_id != session_id || dc->stream_idx != stream_idx || dc->state == DC_ACTIVE) {
+			continue;
+		}
+
+		dc_close(dc, "punch session aborted");
+	}
+}
+
+int datachannel_punch_status(node_t *peer, uint64_t session_id, unsigned int stream_idx) {
+	for list_each(datachannel_t, dc, datachannel_list) {
+		if(dc->close_pending || dc->write_error || dc->peer != peer || dc->role != DC_ROLE_DIRECT || dc->session_id != session_id || dc->stream_idx != stream_idx) {
+			continue;
+		}
+
+		return dc->state == DC_ACTIVE ? 2 : 1;
+	}
+
+	return 0;
+}
+
+bool datachannel_has_active_direct(node_t *peer) {
+	for list_each(datachannel_t, dc, datachannel_list) {
+		if(!dc->close_pending && !dc->write_error && dc->peer == peer && dc->role == DC_ROLE_DIRECT && dc->state == DC_ACTIVE) {
+			return true;
+		}
+	}
+
+	return false;
 }
 
 bool datachannel_has_active_path(node_t *to) {

@@ -50,6 +50,7 @@ extern int tdc1_format_preamble(char *out, size_t outlen, const tdc1_preamble_t 
 extern bool tdc1_valid_frame_header(uint16_t len, uint8_t kind);
 extern int tdc1_parse_frame(const uint8_t *data, size_t avail, uint16_t *payload_len, uint8_t *kind);
 extern bool tdc1_queue_data_frame(size_t queued, size_t payload_len, size_t limit);
+extern bool tdc1_punch_sptps_initiator(const char *self_name, const char *peer_name);
 extern bool tdc1_frame_direction_valid(datachannel_role_t role, const node_id_t *peer_id, const node_id_t *self_id, const node_id_t *to_id, const node_id_t *from_id, bool from_known, bool from_reachable, bool allow_transit);
 
 extern void datachannel_init(void);
@@ -63,6 +64,10 @@ extern void datachannel_peer_connected(node_t *node);
 extern void datachannel_peer_disconnected(node_t *node);
 extern bool datachannel_has_active_path(node_t *to);
 extern bool datachannel_send_datagram(node_t *to, node_t *from, const void *data, size_t len);
+extern bool datachannel_adopt_punched(node_t *peer, uint64_t session_id, unsigned int stream_idx, int fd);
+extern void datachannel_abort_punch_incomplete(node_t *peer, uint64_t session_id, unsigned int stream_idx);
+extern int datachannel_punch_status(node_t *peer, uint64_t session_id, unsigned int stream_idx);
+extern bool datachannel_has_active_direct(node_t *peer);
 extern size_t datachannel_queue_limit(void);
 extern bool dump_datachannels(connection_t *c);
 

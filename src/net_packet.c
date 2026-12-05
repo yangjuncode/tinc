@@ -51,6 +51,7 @@
 #include "logger.h"
 #include "net.h"
 #include "netutl.h"
+#include "pathctl.h"
 #include "protocol.h"
 #include "random.h"
 #include "route.h"
@@ -78,6 +79,52 @@ static void *lz4_state = NULL;
 #endif // HAVE_LZ4
 
 static void send_udppacket(node_t *, vpn_packet_t *);
+
+/* SPTPS 的 send_data 回调没有上下文参数；用严格作用域静态变量避免修改 sptps 公共 API。 */
+static bool send_ctx_active;
+static send_ctx_t active_send_ctx;
+
+bool send_sptps_record_ctx(node_t *to, uint8_t type, const void *data, uint16_t len, const send_ctx_t *ctx) {
+	if(!to) {
+		return false;
+	}
+
+	if(!ctx || ctx->mode == SEND_MODE_NORMAL) {
+		return sptps_send_record(&to->sptps, type, data, len);
+	}
+
+	if(send_ctx_active) {
+		logger(DEBUG_ALWAYS, LOG_ERR, "Refusing nested SPTPS send context");
+		return false;
+	}
+
+	active_send_ctx = *ctx;
+	send_ctx_active = true;
+	bool result = sptps_send_record(&to->sptps, type, data, len);
+	send_ctx_active = false;
+	memset(&active_send_ctx, 0, sizeof(active_send_ctx));
+	return result;
+}
+
+static bool send_forced_meta_ctrl(node_t *to, node_t *from, const void *data, size_t len) {
+	if(len < SPTPS_DATAGRAM_OVERHEAD || len > 1221) {
+		logger(DEBUG_ALWAYS, LOG_ERR, "Refusing invalid SPTPS control datagram length %zu", len);
+		return false;
+	}
+
+	char *buf = alloca(B64_SIZE(len));
+	b64encode_tinc(data, buf, len);
+
+	int needed = snprintf(NULL, 0, "%d %s %s %d %s", REQ_KEY, from->name, to->name, SPTPS_CTRL, buf);
+
+	/* 请求行连同末尾换行和 NUL 都必须留在 meta 缓冲区内。 */
+	if(needed < 0 || (size_t)needed + 2 >= MAXBUFSIZE) {
+		logger(DEBUG_ALWAYS, LOG_ERR, "Refusing overlong SPTPS control request for %s (%s)", to->name, to->hostname);
+		return false;
+	}
+
+	return send_request(to->nexthop->connection, "%d %s %s %d %s", REQ_KEY, from->name, to->name, SPTPS_CTRL, buf);
+}
 
 unsigned replaywin = 32;
 bool localdiscovery = true;
@@ -977,6 +1024,15 @@ end:
 }
 
 bool send_sptps_data(node_t *to, node_t *from, int type, const void *data, size_t len) {
+	if(send_ctx_active && active_send_ctx.mode == SEND_MODE_FORCE_META_TCP) {
+		if(type != PKT_CTRL) {
+			logger(DEBUG_ALWAYS, LOG_ERR, "Refusing non-control SPTPS record type %d in forced meta-TCP context", type);
+			return false;
+		}
+
+		return send_forced_meta_ctrl(to, from, data, len);
+	}
+
 	size_t origlen = len - SPTPS_DATAGRAM_OVERHEAD;
 	node_t *relay = (to->via != myself && (type == PKT_PROBE || origlen <= to->via->minmtu)) ? to->via : to->nexthop;
 	bool direct = from == myself && to == relay;
@@ -1084,6 +1140,15 @@ bool receive_sptps_record(void *handle, uint8_t type, const void *data, uint16_t
 		}
 
 		return true;
+	}
+
+	if(type == PKT_CTRL) {
+		if(len > PATHCTL_MAX_PLAINTEXT) {
+			logger(DEBUG_ALWAYS, LOG_ERR, "Control message from %s (%s) exceeds plaintext limit (%d > %d)", from->name, from->hostname, len, PATHCTL_MAX_PLAINTEXT);
+			return false;
+		}
+
+		return pathctl_receive(from, data, len);
 	}
 
 	if(len > MTU) {

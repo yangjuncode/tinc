@@ -71,6 +71,7 @@ const request_entry_t *get_request_entry(request_t req) {
 		[SPTPS_PACKET] = {sptps_tcppacket_h, "SPTPS_PACKET"},
 		[UDP_INFO] = {udp_info_h, "UDP_INFO"},
 		[MTU_INFO] = {mtu_info_h, "MTU_INFO"},
+		[TCP_ADDR_INFO] = {tcp_addr_info_h, "TCP_ADDR_INFO"},
 	};
 	return &request_entries[req];
 }

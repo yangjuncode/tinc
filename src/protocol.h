@@ -53,8 +53,11 @@ typedef enum request_t {
 	REQ_PUBKEY, ANS_PUBKEY,
 	SPTPS_PACKET,
 	UDP_INFO, MTU_INFO,
+	TCP_ADDR_INFO,
 	LAST                                            /* Guardian for the highest request number */
 } request_t;
+
+#define SPTPS_CTRL 200
 
 typedef bool (request_handler_t)(connection_t *c, const char *request);
 
@@ -142,6 +145,7 @@ extern request_handler_t tcppacket_h;
 extern request_handler_t sptps_tcppacket_h;
 extern request_handler_t control_h;
 extern request_handler_t udp_info_h;
+extern request_handler_t tcp_addr_info_h;
 extern request_handler_t mtu_info_h;
 
 #endif

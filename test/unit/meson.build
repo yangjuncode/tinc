@@ -50,6 +50,15 @@ tests = {
   'tdc1_parser': {
     'code': 'test_tdc1_parser.c',
   },
+  'pathctl_tlv': {
+    'code': 'test_pathctl_tlv.c',
+  },
+  'tcppunch_mapping': {
+    'code': 'test_tcppunch_mapping.c',
+  },
+  'tcppunch_conflict': {
+    'code': 'test_tcppunch_conflict.c',
+  },
   'proxy': {
     'code': 'test_proxy.c',
   },

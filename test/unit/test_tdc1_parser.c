@@ -170,6 +170,14 @@ static void test_direction_binding_rejects_forgery(void **state) {
 	assert_false(tdc1_frame_direction_valid(DC_ROLE_TRUNK_CLIENT, &peer, &self, &self, &other, true, false, false));
 }
 
+
+static void test_punch_sptps_role_uses_name_order(void **state) {
+	(void)state;
+	assert_true(tdc1_punch_sptps_initiator("alpha", "beta"));
+	assert_false(tdc1_punch_sptps_initiator("beta", "alpha"));
+	assert_false(tdc1_punch_sptps_initiator("alpha", "alpha"));
+}
+
 int main(void) {
 	const struct CMUnitTest tests[] = {
 		cmocka_unit_test(test_parse_valid_direct),
@@ -182,6 +190,7 @@ int main(void) {
 		cmocka_unit_test(test_frame_parse_multiple_tail),
 		cmocka_unit_test(test_queue_limit_complete_frame),
 		cmocka_unit_test(test_direction_binding_rejects_forgery),
+		cmocka_unit_test(test_punch_sptps_role_uses_name_order),
 	};
 	return cmocka_run_group_tests(tests, NULL, NULL);
 }
