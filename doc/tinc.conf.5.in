@@ -474,6 +474,27 @@ with a warning.
 Scope of redundant duplicate sending; only effective with
 .Li MultipathMode Li = redundant
 once the experimental mode is enabled.
+.It Va UDPLossHigh Li = Ar percent Pq 5
+.It Va UDPLossLow Li = Ar percent Pq 1
+Loss thresholds in percent driving the UDP AIMD rate controller (P3c).
+When the measured loss exceeds
+.Va UDPLossHigh ,
+the UDP send rate is reduced to 85% of the delivered rate; when it stays below
+.Va UDPLossLow
+and demand exceeds the limit, the limit is increased additively.
+.It Va UDPMinRate Li = Ar bytes/sec Pq 16384
+Lower bound of the UDP AIMD rate limiter.
+Probe, handshake and control records are exempt from rate limiting.
+.It Va TargetQueueDelay Li = Ar milliseconds Pq 50
+.It Va TCPProbeFloor Li = Ar bytes/sec Pq 131072
+TCP data channel queue control (P3c): the soft queue limit is
+the measured send rate (at least
+.Va TCPProbeFloor )
+multiplied by
+.Va TargetQueueDelay ,
+clamped between 4 maximum frames and 1MB, bounded above by
+.Va DataChannelQueueLimit .
+The kernel notsent byte count is included when available.
 .It Va Name Li = Ar name Bq required
 This is the name which identifies this tinc daemon.
 It must be unique for the virtual private network this daemon will connect to.
