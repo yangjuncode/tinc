@@ -20,6 +20,7 @@
 #include "system.h"
 #include "tls.h"
 #include "transport.h"
+#include "transport_proxy.h"
 #include "websocket.h"
 
 #include <inttypes.h>
@@ -1490,9 +1491,45 @@ static void dc_start_peer(node_t *peer, datachannel_role_t role, unsigned int st
 		return;
 	}
 
-	int fd = socket(target.sa.sa_family, SOCK_STREAM, IPPROTO_TCP);
+	/* 代理策略（与 meta 一致）：http/socks4/socks5 时连代理地址、CONNECT 最终目标；
+	   exec 不派生主动 TDC1（多流无法复制 pipe 进程语义）；打洞接管的 fd 不走此路径。 */
+	bool use_proxy = proxytype == PROXY_HTTP || proxytype == PROXY_SOCKS4 || proxytype == PROXY_SOCKS5;
+
+	if(proxytype == PROXY_EXEC) {
+		logger(DEBUG_CONNECTIONS, LOG_DEBUG, "Not deriving active data channel to %s over exec proxy", peer->name);
+		return;
+	}
+
+	sockaddr_t dial = target;
+	struct addrinfo *proxyai = NULL;
+
+	if(use_proxy) {
+		if(proxytype == PROXY_SOCKS4 && target.sa.sa_family != AF_INET) {
+			return;     /* SOCKS4 仅 IPv4 目标：本候选不适用 */
+		}
+
+		proxyai = str2addrinfo(proxyhost, proxyport, SOCK_STREAM);
+
+		if(!proxyai) {
+			logger(DEBUG_CONNECTIONS, LOG_ERR, "Could not resolve proxy address for data channel to %s", peer->name);
+
+			if(role == DC_ROLE_TRUNK_CLIENT) {
+				dc_schedule_trunk_retry(peer);
+			}
+
+			return;
+		}
+
+		memcpy(&dial, proxyai->ai_addr, proxyai->ai_addrlen <= sizeof(dial) ? proxyai->ai_addrlen : sizeof(dial));
+	}
+
+	int fd = socket(dial.sa.sa_family, SOCK_STREAM, IPPROTO_TCP);
 
 	if(fd < 0) {
+		if(proxyai) {
+			freeaddrinfo(proxyai);
+		}
+
 		if(role == DC_ROLE_TRUNK_CLIENT) {
 			dc_schedule_trunk_retry(peer);
 		}
@@ -1502,14 +1539,22 @@ static void dc_start_peer(node_t *peer, datachannel_role_t role, unsigned int st
 
 	dc_configure_socket(fd);
 
-	if(connect(fd, &target.sa, (socklen_t)sockaddr_len(&target)) && !sockinprogress(sockerrno)) {
+	if(connect(fd, &dial.sa, (socklen_t)sockaddr_len(&dial)) && !sockinprogress(sockerrno)) {
 		closesocket(fd);
+
+		if(proxyai) {
+			freeaddrinfo(proxyai);
+		}
 
 		if(role == DC_ROLE_TRUNK_CLIENT) {
 			dc_schedule_trunk_retry(peer);
 		}
 
 		return;
+	}
+
+	if(proxyai) {
+		freeaddrinfo(proxyai);
 	}
 
 	datachannel_t *dc = dc_alloc();
@@ -1522,14 +1567,46 @@ static void dc_start_peer(node_t *peer, datachannel_role_t role, unsigned int st
 	dc->peer_key = peer->ecdsa;
 	dc->peer_id = peer->id;
 
+	bool dc_want_ws = (peer->connection->ep_scheme == EP_WS || peer->connection->ep_scheme == EP_WSS) && peer->connection->ep_host;
+
+	/* 裸 TDC1 + 代理：顶层即 proxy 层（CONNECT 最终目标后直发前导行）。 */
+	if(use_proxy && !dc_want_ws) {
+		transport_t *raw = transport_raw_new(fd);
+		dc->transport = transport_proxy_new(raw, proxytype, proxyuser, proxypass, &target);
+
+		if(!dc->transport) {
+			logger(DEBUG_CONNECTIONS, LOG_ERR, "Could not create proxy transport for data channel to %s", peer->name);
+			transport_free_chain(raw);
+			dc->socket = -1;
+			dc_close(dc, "proxy setup failed");
+			return;
+		}
+	}
+
 	/* meta 连接本身经 ws 时，数据通道同样走 ws（防火墙后 only-80/443 场景）。
 	   复用 meta 连接的 host/path；ws 升级完成后才发送 TDC1 前导行。 */
-	if((peer->connection->ep_scheme == EP_WS || peer->connection->ep_scheme == EP_WSS) && peer->connection->ep_host) {
+	if(dc_want_ws) {
 		bool wss = peer->connection->ep_scheme == EP_WSS;
 		char *port = NULL;
 		sockaddr2str(&target, NULL, &port);
 		transport_t *raw = transport_raw_new(fd);
 		transport_t *lower = raw;
+
+		/* 链顺序 ws -> tls -> proxy -> raw：代理协商在最底层先行。 */
+		if(use_proxy) {
+			transport_t *px = transport_proxy_new(lower, proxytype, proxyuser, proxypass, &target);
+
+			if(!px) {
+				logger(DEBUG_CONNECTIONS, LOG_ERR, "Could not create proxy transport for data channel to %s", peer->name);
+				transport_free_chain(raw);
+				dc->socket = -1;
+				free(port);
+				dc_close(dc, "proxy setup failed");
+				return;
+			}
+
+			lower = px;
+		}
 
 		if(wss) {
 			/* 读取对端 host 配置中的 CA/调试开关（与 meta 出站一致）。 */
