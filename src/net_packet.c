@@ -51,6 +51,7 @@
 #include "ipv6.h"
 #include "logger.h"
 #include "net.h"
+#include "multipath.h"
 #include "netutl.h"
 #include "pathctl.h"
 #include "protocol.h"
@@ -698,6 +699,7 @@ void receive_sptps_datagram(node_t *from, node_t *to, const uint8_t *data, size_
 	if(rinfo.result == SPTPS_RECV_DUP) {
 		/* 认证通过但窗口内重复（设计 §6.1）：静默丢弃，不触发 rekey。 */
 		logger(DEBUG_TRAFFIC, LOG_DEBUG, "Duplicate SPTPS datagram from %s seqno %u, silently dropped", from->name, rinfo.seqno);
+		mp_rx_count(from, false, true, 0);
 		return;
 	}
 
@@ -1065,9 +1067,14 @@ bool send_sptps_data(node_t *to, node_t *from, int type, const void *data, size_
 	bool relay_supported = (relay->options >> 24) >= 4;
 	bool tcponly = (myself->options | relay->options) & OPTION_TCPONLY;
 
+	/* P3 固定路径发送：PATH_PING/PONG 须测量 UDP 直路径本体，
+	   绕过 TDC1/PreferTCP 调度直接走 UDP。 */
+	bool pin_udp = send_ctx_active && active_send_ctx.mode == SEND_MODE_PIN_PATH
+	               && active_send_ctx.pinned_path_id == MP_PATH_UDP_DIRECT;
+
 	/* 活跃 TDC1 数据通道建立后立即承载业务数据；握手仍走 meta 控制路径。
 	   PreferTCP 时 UDP 探测也无意义，一并优先走 TDC1。 */
-	if(type != SPTPS_HANDSHAKE && (type != PKT_PROBE || prefer_tcp(to)) && datachannel_send_datagram(to, from, data, len)) {
+	if(!pin_udp && type != SPTPS_HANDSHAKE && (type != PKT_PROBE || prefer_tcp(to)) && datachannel_send_datagram(to, from, data, len)) {
 		logger(DEBUG_TRAFFIC, LOG_INFO, "Sending packet from %s (%s) to %s (%s) via TDC1", from->name, from->hostname, to->name, to->hostname);
 		return true;
 	}
@@ -1100,6 +1107,10 @@ bool send_sptps_data(node_t *to, node_t *from, int type, const void *data, size_
 		} else {
 			return send_request(to->nexthop->connection, "%d %s %s %d %s", REQ_KEY, from->name, to->name, SPTPS_PACKET, buf);
 		}
+	}
+
+	if(type != PKT_PROBE && type != SPTPS_HANDSHAKE) {
+		mp_note_data_tx(to);
 	}
 
 	size_t overhead = 0;
@@ -1164,6 +1175,7 @@ bool receive_sptps_record(void *handle, uint8_t type, const void *data, uint16_t
 			from->status.validkey = true;
 			from->status.waitingforkey = false;
 			logger(DEBUG_META, LOG_INFO, "SPTPS key exchange with %s (%s) successful", from->name, from->hostname);
+			multipath_node_reset(from);
 		}
 
 		return true;
@@ -1175,8 +1187,16 @@ bool receive_sptps_record(void *handle, uint8_t type, const void *data, uint16_t
 			return false;
 		}
 
+		/* PATH_PING 计 rx_probe；其余控制（含 PONG/REPORT）既不计 probe 也不计 unique。 */
+		if(len >= 4 && ((const uint8_t *)data)[0] == PATHCTL_PATH_PING) {
+			mp_rx_count(from, true, false, len);
+		}
+
 		return pathctl_receive(from, data, len);
 	}
+
+	/* 普通数据：到达通道 rx_unique + rx_bytes，并标记本端发送活跃无关（接收侧）。 */
+	mp_rx_count(from, false, false, len);
 
 	if(len > MTU) {
 		logger(DEBUG_ALWAYS, LOG_ERR, "Packet from %s (%s) larger than maximum supported size (%d > %d)", from->name, from->hostname, len, MTU);

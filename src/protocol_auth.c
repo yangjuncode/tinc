@@ -33,6 +33,7 @@
 #include "logger.h"
 #include "meta.h"
 #include "names.h"
+#include "multipath.h"
 #include "net.h"
 #include "netutl.h"
 #include "node.h"
@@ -874,6 +875,10 @@ bool send_ack(connection_t *c) {
 
 	if(tcppunch_enabled()) {
 		cap_options |= OPTION_TCPPUNCH;
+	}
+
+	if(multipath_enabled) {
+		cap_options |= OPTION_MULTIPATH;
 	}
 	return send_request(c, "%d %s %d %x", ACK, myport.udp, c->estimated_weight, (c->options & 0xffffff) | cap_options | (experimental ? (PROT_MINOR << 24) : 0));
 }

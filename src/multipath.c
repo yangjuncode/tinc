@@ -1,0 +1,410 @@
+/*
+    multipath.c -- P3 路径测量原型：单向探测、RTT、计数上报与滑窗丢包
+    Copyright (C) 2026 tinc development team
+
+    设计 doc/multipath-websocket-design.md §6。保守单路径：只测量，不并发调度。
+*/
+
+#include "system.h"
+
+#include <time.h>
+
+#include "logger.h"
+#include "multipath.h"
+#include "net.h"
+#include "node.h"
+#include "pathctl.h"
+#include "protocol.h"
+#include "xalloc.h"
+
+bool multipath_enabled = true;
+
+uint64_t mp_now_us(void) {
+	struct timespec ts;
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return (uint64_t)ts.tv_sec * 1000000 + (uint64_t)ts.tv_nsec / 1000;
+}
+
+/* 全局非零代际计数器：每条到达通道重建分配新值。 */
+static uint16_t mp_epoch_counter;
+
+static uint16_t mp_next_epoch(void) {
+	mp_epoch_counter++;
+
+	if(!mp_epoch_counter) {
+		mp_epoch_counter = 1;
+	}
+
+	return mp_epoch_counter;
+}
+
+/* 节点测量状态存于 node->mp_state（node.h void 指针）。 */
+static mp_node_state_t *mp_state(node_t *n) {
+	return n ? (mp_node_state_t *)n->mp_state : NULL;
+}
+
+static mp_node_state_t *mp_state_ensure(node_t *n) {
+	if(!n) {
+		return NULL;
+	}
+
+	if(!n->mp_state) {
+		n->mp_state = xzalloc(sizeof(mp_node_state_t));
+		mp_node_state_t *st = mp_state(n);
+		st->udp.path_id = MP_PATH_UDP_DIRECT;
+		st->udp.srtt_us = 100000;   /* 冷启动默认 100ms（设计 §6.2） */
+		st->rx_udp.rx_epoch = mp_next_epoch();
+		st->report_seq = 0;
+	}
+
+	return mp_state(n);
+}
+
+void multipath_node_reset(node_t *n) {
+	/* SPTPS 会话重建：报告序列/基线清零，到达通道换新代际（设计 §6.2）。 */
+	mp_node_state_t *st = mp_state_ensure(n);
+
+	if(!st) {
+		return;
+	}
+
+	st->rx_udp.rx_epoch = mp_next_epoch();
+	st->rx_udp.rx_probe = 0;
+	st->rx_udp.rx_unique = 0;
+	st->rx_udp.rx_bytes = 0;
+	st->rx_udp.rx_dup = 0;
+	st->report_seq = 0;
+	st->udp.last_report_seq = 0;
+	st->udp.report_seen = false;
+	st->udp.last_rx_epoch = 0;
+	memset(st->udp.win, 0, sizeof(st->udp.win));
+	memset(st->udp.outstanding, 0, sizeof(st->udp.outstanding));
+	st->udp.loss_1s_valid = false;
+	st->udp.loss_4s_valid = false;
+}
+
+void mp_note_data_tx(node_t *n) {
+	mp_node_state_t *st = mp_state(n);
+
+	if(st) {
+		st->last_data_tx_us = mp_now_us();
+	}
+}
+
+void mp_rx_count(node_t *from, bool is_probe, bool is_dup, size_t bytes) {
+	if(!multipath_enabled || !from) {
+		return;
+	}
+
+	mp_node_state_t *st = mp_state_ensure(from);
+
+	if(is_dup) {
+		st->rx_udp.rx_dup++;
+		return;
+	}
+
+	if(is_probe) {
+		st->rx_udp.rx_probe++;
+	} else {
+		st->rx_udp.rx_unique++;
+		st->rx_udp.rx_bytes += (uint32_t)bytes;
+	}
+}
+
+/* ---- PATH_PING 发送（UDP direct 固定路径） ---- */
+
+static bool mp_node_capable(node_t *n) {
+	return n && n != myself && n->status.validkey
+	       && ((n->options | n->cap_confirmed_mask) & OPTION_MULTIPATH);
+}
+
+static void mp_send_ping(node_t *n, mp_node_state_t *st) {
+	mp_path_state_t *p = &st->udp;
+
+	pathctl_message_t msg = {
+		.subtype = PATHCTL_PATH_PING,
+		.has_path_ping = true,
+		.ping_path_id = p->path_id,
+		.ping_seq = p->next_seq,
+		.ping_tx_time_us = mp_now_us(),
+	};
+
+	uint8_t wire[64];
+	int len = pathctl_format_message(&msg, wire, sizeof(wire));
+
+	if(len <= 0) {
+		return;
+	}
+
+	/* 记录未完成 probe（覆盖最旧槽位；64 槽对 20/s x 数秒充足）。 */
+	unsigned int slot = p->next_seq % 64;
+	p->outstanding[slot].seq = p->next_seq;
+	p->outstanding[slot].tx_time_us = msg.ping_tx_time_us;
+	p->outstanding[slot].valid = true;
+
+	send_ctx_t ctx = {
+		.mode = SEND_MODE_PIN_PATH,
+		.is_ping = true,
+		.pinned_path_id = p->path_id,
+	};
+
+	if(send_sptps_record_ctx(n, PKT_CTRL, wire, (uint16_t)len, &ctx)) {
+		p->tx_probe++;
+		p->next_seq++;
+	}
+}
+
+void mp_handle_ping(node_t *from, uint8_t path_id, uint16_t seq, uint64_t tx_time_us) {
+	if(!multipath_enabled || !from) {
+		return;
+	}
+
+	/* 已认证新 PING 计入到达通道 rx_probe（在 receive 分发处统一记账），
+	   此处同步回复 PONG：echo_time 逐字节复制，hold 为收发到发送的单调差。 */
+	uint64_t recv_us = mp_now_us();
+
+	pathctl_message_t msg = {
+		.subtype = PATHCTL_PATH_PONG,
+		.has_path_pong = true,
+		.pong_path_id = path_id,
+		.pong_seq = seq,
+		.pong_echo_time_us = tx_time_us,
+	};
+
+	uint8_t wire[64];
+	int len = pathctl_format_message(&msg, wire, sizeof(wire));
+
+	if(len <= 0) {
+		return;
+	}
+
+	uint64_t hold = mp_now_us() - recv_us;
+	msg.pong_hold_time_us = hold > UINT32_MAX ? UINT32_MAX : (uint32_t)hold;
+	len = pathctl_format_message(&msg, wire, sizeof(wire));
+
+	if(len <= 0) {
+		return;
+	}
+
+	/* PONG 同样固定走 UDP direct 反向路径；is_ping=false 不增 tx_probe。 */
+	send_ctx_t ctx = {
+		.mode = SEND_MODE_PIN_PATH,
+		.is_ping = false,
+		.pinned_path_id = MP_PATH_UDP_DIRECT,
+	};
+	send_sptps_record_ctx(from, PKT_CTRL, wire, (uint16_t)len, &ctx);
+}
+
+void mp_handle_pong(node_t *from, uint8_t path_id, uint16_t seq, uint64_t echo_time_us, uint32_t hold_time_us) {
+	if(!multipath_enabled || !from) {
+		return;
+	}
+
+	mp_node_state_t *st = mp_state(from);
+
+	if(!st || path_id != MP_PATH_UDP_DIRECT) {
+		return;
+	}
+
+	mp_path_state_t *p = &st->udp;
+	unsigned int slot = seq % 64;
+
+	/* 仅 (path_id, seq) 精确匹配且 echo 一致才接受（设计 §6.2）。 */
+	if(!p->outstanding[slot].valid || p->outstanding[slot].seq != seq
+	   || p->outstanding[slot].tx_time_us != echo_time_us) {
+		return;
+	}
+
+	p->outstanding[slot].valid = false;
+
+	uint64_t now = mp_now_us();
+	uint64_t rtt = 0;
+
+	if(now > echo_time_us + hold_time_us) {
+		rtt = now - echo_time_us - hold_time_us;
+	}
+
+	/* RFC 6298 */
+	if(!p->rtt_valid) {
+		p->srtt_us = rtt;
+		p->rttvar_us = rtt / 2;
+		p->rtt_valid = true;
+	} else {
+		int64_t err = (int64_t)p->srtt_us - (int64_t)rtt;
+		uint64_t abserr = err < 0 ? (uint64_t)(-err) : (uint64_t)err;
+		p->rttvar_us = (3 * p->rttvar_us + abserr) / 4;
+		p->srtt_us = (7 * p->srtt_us + rtt) / 8;
+	}
+}
+
+/* ---- PATH_REPORT 生成与接收 ---- */
+
+static void mp_send_report(node_t *n, mp_node_state_t *st) {
+	pathctl_message_t msg = {
+		.subtype = PATHCTL_PATH_REPORT,
+		.has_path_report = true,
+		.report_seq = ++st->report_seq,
+		.report_count = 1,
+	};
+	msg.report_entries[0] = (pathctl_path_report_entry_t) {
+		.path_id = MP_PATH_UDP_DIRECT,
+		.rx_epoch = st->rx_udp.rx_epoch,
+		.rx_probe = st->rx_udp.rx_probe,
+		.rx_unique = st->rx_udp.rx_unique,
+		.rx_bytes = st->rx_udp.rx_bytes,
+		.rx_dup = st->rx_udp.rx_dup,
+	};
+
+	uint8_t wire[128];
+	int len = pathctl_format_message(&msg, wire, sizeof(wire));
+
+	if(len <= 0) {
+		return;
+	}
+
+	send_ctx_t ctx = {
+		.mode = SEND_MODE_FORCE_META_TCP,
+	};
+	send_sptps_record_ctx(n, PKT_CTRL, wire, (uint16_t)len, &ctx);
+}
+
+void mp_handle_report(node_t *from, const void *vmsg) {
+	if(!multipath_enabled || !from) {
+		return;
+	}
+
+	const pathctl_message_t *msg = vmsg;
+	mp_node_state_t *st = mp_state_ensure(from);
+	mp_path_state_t *p = &st->udp;
+
+	/* 同会话乱序报告过滤；会话重建时 last_report_seq 已清零。 */
+	if(msg->report_seq <= p->last_report_seq && p->last_report_seq) {
+		return;
+	}
+
+	p->last_report_seq = msg->report_seq;
+
+	for(unsigned int i = 0; i < msg->report_count; i++) {
+		const pathctl_path_report_entry_t *rep = &msg->report_entries[i];
+
+		if(rep->path_id != MP_PATH_UDP_DIRECT) {
+			continue;
+		}
+
+		/* epoch 变化：到达通道重建，重对齐基线并跳过本次样本。 */
+		if(rep->rx_epoch != p->last_rx_epoch) {
+			p->last_rx_epoch = rep->rx_epoch;
+			p->last_rx_probe = rep->rx_probe;
+			p->last_tx_probe = p->tx_probe;
+			p->last_rx_bytes = rep->rx_bytes;
+			p->report_seen = true;
+			continue;
+		}
+
+		if(!p->report_seen) {
+			p->last_rx_probe = rep->rx_probe;
+			p->last_tx_probe = p->tx_probe;
+			p->last_rx_bytes = rep->rx_bytes;
+			p->report_seen = true;
+			continue;
+		}
+
+		uint32_t d_rx_probe = rep->rx_probe - p->last_rx_probe;
+		uint32_t d_tx_probe = p->tx_probe - p->last_tx_probe;
+		uint32_t d_rx_bytes = rep->rx_bytes - p->last_rx_bytes;
+
+		if(d_rx_probe > 0x7fffffffU || d_tx_probe > 0x7fffffffU || d_rx_bytes > 0x7fffffffU) {
+			continue;
+		}
+
+		p->last_rx_probe = rep->rx_probe;
+		p->last_tx_probe = p->tx_probe;
+		p->last_rx_bytes = rep->rx_bytes;
+
+		p->win[p->win_pos].rx_probe = d_rx_probe;
+		p->win[p->win_pos].tx_probe = d_tx_probe;
+		p->win[p->win_pos].rx_bytes = d_rx_bytes;
+		p->win_pos = (p->win_pos + 1) % 8;
+
+		/* 双尺度聚合：近 2 槽 1s 快窗口 / 8 槽 4s 稳态窗口。 */
+		uint32_t tx1 = 0, rx1 = 0, tx4 = 0, rx4 = 0;
+
+		for(unsigned int k = 0; k < 8; k++) {
+			unsigned int idx = (p->win_pos + 8 - 1 - k) % 8;
+			tx4 += p->win[idx].tx_probe;
+			rx4 += p->win[idx].rx_probe;
+
+			if(k < 2) {
+				tx1 += p->win[idx].tx_probe;
+				rx1 += p->win[idx].rx_probe;
+			}
+		}
+
+		p->loss_1s_valid = tx1 >= 10;
+		p->loss_1s = p->loss_1s_valid ? 1.0 - (double)rx1 / (double)tx1 : 0.0;
+
+		if(p->loss_1s < 0) {
+			p->loss_1s = 0;
+		}
+
+		p->loss_4s_valid = tx4 >= 20;
+		p->loss_4s = p->loss_4s_valid ? 1.0 - (double)rx4 / (double)tx4 : 0.0;
+
+		if(p->loss_4s < 0) {
+			p->loss_4s = 0;
+		}
+
+		/* 吞吐率 EWMA alpha=0.25，报告周期约 0.5s。 */
+		uint64_t rate = (uint64_t)(d_rx_bytes * 2);
+		p->delivered_rate = p->delivered_rate ? (p->delivered_rate * 3 + rate) / 4 : rate;
+	}
+}
+
+/* ---- 周期驱动 ---- */
+
+void multipath_periodic(void) {
+	if(!multipath_enabled) {
+		return;
+	}
+
+	uint64_t now = mp_now_us();
+
+	for splay_each(node_t, n, &node_tree) {
+		if(!mp_node_capable(n)) {
+			continue;
+		}
+
+		mp_node_state_t *st = mp_state_ensure(n);
+		bool active = now - st->last_data_tx_us < 2000000;
+		uint64_t probe_interval = active ? 50000 : 500000;    /* 20/s 活跃，2/s 空闲 */
+
+		if(now - st->last_probe_us >= probe_interval) {
+			st->last_probe_us = now;
+			mp_send_ping(n, st);
+		}
+
+		if(now - st->last_report_us >= 500000) {
+			st->last_report_us = now;
+			mp_send_report(n, st);
+		}
+	}
+}
+
+int mp_dump_path(node_t *n, char *buf, int buflen) {
+	mp_node_state_t *st = mp_state(n);
+
+	if(!st) {
+		return snprintf(buf, (size_t)buflen, "no measurement state");
+	}
+
+	mp_path_state_t *p = &st->udp;
+	return snprintf(buf, (size_t)buflen,
+	                "udp-direct path_id=%u tx_probe=%u rtt=%.1fms loss1s=%s%.1f%% loss4s=%s%.1f%% rate=%luB/s rx_epoch=%u",
+	                p->path_id, p->tx_probe, p->srtt_us / 1000.0,
+	                p->loss_1s_valid ? "" : "n/a:", p->loss_1s * 100,
+	                p->loss_4s_valid ? "" : "n/a:", p->loss_4s * 100,
+	                (unsigned long)p->delivered_rate, st->rx_udp.rx_epoch);
+}
+
+void multipath_init(void) {
+}

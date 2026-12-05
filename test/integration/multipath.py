@@ -1,0 +1,100 @@
+#!/usr/bin/env python3
+
+"""P3 测量原型集成测试：PATH_PING/PONG 单向探测、RTT 与 PATH_REPORT 计数。"""
+
+import time
+import typing as T
+
+from testlib import check, cmd, external as ext, template, util
+from testlib.log import log
+from testlib.proc import Script, Tinc
+from testlib.test import Test
+
+util.require_root()
+util.require_command("ip", "netns", "list")
+util.require_path("/dev/net/tun")
+
+MASK = 24
+IP_A = "192.168.41.1"
+IP_B = "192.168.41.2"
+
+
+def start_node(node: Tinc) -> None:
+    new_script = Script.TINC_UP.name not in node._scripts
+    if new_script:
+        node.add_script(Script.TINC_UP)
+
+    tinc_up = node[Script.TINC_UP]
+    node.cmd("start", "--logfile", node.sub("log"), "-d5")
+    tinc_up.wait()
+
+    if new_script:
+        tinc_up.disable()
+
+    node._port = node.read_port()
+    node.cmd("set", "Port", str(node._port))
+
+
+def init_node(ctx: Test, ip_addr: str, extra: str = "") -> Tinc:
+    node = ctx.node()
+    assert ext.netns_add(node.name)
+    node.cmd(stdin=f"""
+        init {node}
+        set Port 0
+        set Subnet {ip_addr}
+        set Interface {node}
+        set AutoConnect no
+        set Address localhost
+        {extra}
+    """)
+    node.add_script(Script.TINC_UP, template.make_netns_config(node.name, ip_addr, MASK))
+    return node
+
+
+def dump_paths(node: Tinc) -> str:
+    out, _ = node.cmd("dump", "paths")
+    return out
+
+
+def test_probe_and_report(ctx: Test) -> None:
+    """UDP 主路径上测量探活：tx_probe 增长、RTT 有效、对端报告驱动丢包统计。"""
+    foo = init_node(ctx, IP_A)
+    bar = init_node(ctx, IP_B)
+
+    foo.add_script(bar.script_up)
+    start_node(foo)
+    cmd.exchange(foo, bar)
+    bar.add_script(foo.script_up)
+    bar.cmd("add", "ConnectTo", foo.name)
+    start_node(bar)
+    foo[bar.script_up].wait()
+    bar[foo.script_up].wait()
+
+    # 制造业务流量使探测进入活跃频率（20/s）。
+    assert ext.ping(IP_B, foo.name)
+
+    # 等待测量积累：dump paths 应报告 tx_probe 增长与 RTT。
+    deadline = time.monotonic() + 12.0
+    out = ""
+    while time.monotonic() < deadline:
+        out = dump_paths(foo)
+        if "tx_probe=" in out:
+            tx_str = out.split("tx_probe=")[1].split()[0]
+            try:
+                if int(tx_str) >= 5:
+                    break
+            except ValueError:
+                pass
+        time.sleep(0.5)
+    else:
+        raise AssertionError(f"expected tx_probe >= 5 in dump paths, got: {out!r}")
+
+    log.info("probe counting visible: %s", out.strip())
+    check.true("rtt=" in out)
+    check.true("rx_epoch=" in out)
+
+    log.info("multipath measurement prototype active on UDP direct path")
+
+
+with Test("multipath probe and report") as context:
+    test_probe_and_report(context)

@@ -2,6 +2,8 @@
     control.c -- Control socket handling.
     Copyright (C) 2013 Guus Sliepen <guus@tinc-vpn.org>
 
+bool dump_paths(connection_t *c);
+
     This program is free software; you can redistribute it and/or modify
     it under the terms of the GNU General Public License as published by
     the Free Software Foundation; either version 2 of the License, or
@@ -25,6 +27,7 @@
 #include "tcppunch.h"
 #include "logger.h"
 #include "names.h"
+#include "multipath.h"
 #include "net.h"
 #include "netutl.h"
 #include "protocol.h"
@@ -35,6 +38,8 @@
 #include "pidfile.h"
 
 char controlcookie[65];
+
+bool dump_paths(connection_t *c);
 
 static bool control_return(connection_t *c, int type, int error) {
 	return send_request(c, "%d %d %d", CONTROL, type, error);
@@ -79,6 +84,9 @@ bool control_h(connection_t *c, const char *request) {
 
 	case REQ_DUMP_PUNCH:
 		return dump_punch_status(c);
+
+	case REQ_DUMP_PATHS:
+		return dump_paths(c);
 
 	case REQ_PURGE:
 		purge();
@@ -246,4 +254,19 @@ void exit_control(void) {
 #endif
 
 	unlink(pidfilename);
+}
+
+/* P3 测量观测：tinc dump paths。 */
+bool dump_paths(connection_t *c) {
+	for splay_each(node_t, n, &node_tree) {
+		if(n == myself) {
+			continue;
+		}
+
+		char desc[256];
+		mp_dump_path(n, desc, sizeof(desc));
+		send_request(c, "%d %d PATH %s %s", CONTROL, REQ_DUMP_PATHS, n->name, desc);
+	}
+
+	return send_request(c, "%d %d", CONTROL, REQ_DUMP_PATHS);
 }

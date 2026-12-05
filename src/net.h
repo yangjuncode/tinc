@@ -136,6 +136,7 @@ typedef struct send_ctx_t {
 	uint32_t flow_hash;
 	bool is_critical;
 	bool is_ping;
+	uint8_t pinned_path_id;         /* SEND_MODE_PIN_PATH 的测量路径 ID（设计 §6.2） */
 	struct datachannel_t *pinned;
 	reverse_path_t *reply;
 	uint16_t orig_len;

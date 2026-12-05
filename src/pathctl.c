@@ -2,6 +2,7 @@
 #include "pathctl.h"
 #include "logger.h"
 #include "node.h"
+#include "multipath.h"
 #include "tcppunch.h"
 
 static uint64_t read_be64(const uint8_t *p) {
@@ -484,6 +485,23 @@ bool pathctl_receive(struct node_t *from, const void *data, size_t len) {
 	if(!pathctl_parse_message(data, len, &message)) {
 		logger(DEBUG_ALWAYS, LOG_WARNING, "Rejected malformed control message from %s (%s)", from ? from->name : "unknown", from ? from->hostname : "");
 		return false;
+	}
+
+	switch(message.subtype) {
+	case PATHCTL_PATH_PING:
+		mp_handle_ping(from, message.ping_path_id, message.ping_seq, message.ping_tx_time_us);
+		return true;
+
+	case PATHCTL_PATH_PONG:
+		mp_handle_pong(from, message.pong_path_id, message.pong_seq, message.pong_echo_time_us, message.pong_hold_time_us);
+		return true;
+
+	case PATHCTL_PATH_REPORT:
+		mp_handle_report(from, &message);
+		return true;
+
+	default:
+		break;
 	}
 
 	if(!tcppunch_handle_control(from, &message)) {

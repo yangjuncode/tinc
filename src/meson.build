@@ -153,6 +153,7 @@ src_tincd = [
   'datachannel.c',
   'endpoint.c',
   'pathctl.c',
+  'multipath.c',
   'sha1.c',
   'tls.c',
   'transport.c',

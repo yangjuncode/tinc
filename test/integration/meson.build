@@ -43,6 +43,7 @@ if os_name == 'linux'
     'prefer_tcp.py',
     'websocket.py',
     'wss_tls.py',
+    'multipath.py',
     'device_raw_socket.py',
     'device_tap.py',
     'ns_ping.py',

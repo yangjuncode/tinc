@@ -111,6 +111,8 @@ void free_node(node_t *n) {
 
 	ecdsa_free(n->ecdsa);
 	sptps_stop(&n->sptps);
+	free(n->mp_state);
+	n->mp_state = NULL;
 
 	timeout_del(&n->udp_ping_timeout);
 	timeout_del(&n->datachannel_retry);

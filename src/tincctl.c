@@ -1219,6 +1219,12 @@ static int cmd_dump(int argc, char *argv[]) {
 		sendline(fd, "%d %d", CONTROL, REQ_DUMP_SUBNETS);
 	} else if(!strcasecmp(argv[1], "connections")) {
 		sendline(fd, "%d %d", CONTROL, REQ_DUMP_CONNECTIONS);
+	} else if(!strcasecmp(argv[1], "datachannels")) {
+		sendline(fd, "%d %d", CONTROL, REQ_DUMP_DATACHANNELS);
+	} else if(!strcasecmp(argv[1], "punch")) {
+		sendline(fd, "%d %d", CONTROL, REQ_DUMP_PUNCH);
+	} else if(!strcasecmp(argv[1], "paths")) {
+		sendline(fd, "%d %d", CONTROL, REQ_DUMP_PATHS);
 	} else if(!strcasecmp(argv[1], "graph")) {
 		sendline(fd, "%d %d", CONTROL, REQ_DUMP_NODES);
 		sendline(fd, "%d %d", CONTROL, REQ_DUMP_EDGES);
@@ -1363,6 +1369,18 @@ static int cmd_dump(int argc, char *argv[]) {
 			}
 
 			printf("%s at %s port %s options %x socket %d status %x\n", node, host, port, options, socket, status.value);
+		}
+		break;
+
+		case REQ_DUMP_DATACHANNELS:
+		case REQ_DUMP_PUNCH:
+		case REQ_DUMP_PATHS: {
+			/* 结构化扩展 dump：服务端行已是可读格式，剥掉前两列透传。 */
+			char rest[4096];
+
+			if(sscanf(line, "%*d %*d %4095[^\n]", rest) == 1) {
+				printf("%s\n", rest);
+			}
 		}
 		break;
 

@@ -35,6 +35,7 @@
 #include "logger.h"
 #include "meta.h"
 #include "names.h"
+#include "multipath.h"
 #include "net.h"
 #include "protocol.h"
 #include "subnet.h"
@@ -47,6 +48,15 @@ static int sleeptime = 10;
 time_t last_config_check = 0;
 static timeout_t pingtimer;
 static timeout_t periodictimer;
+static timeout_t mp_timer;
+
+/* P3 测量驱动：50ms 粒度（探测 20/s 活跃、报告 2/s）。 */
+static void mp_timer_handler(void *data) {
+	multipath_periodic();
+	timeout_set(data, &(struct timeval) {
+		0, 50000
+	});
+}
 static struct timeval last_periodic_run_time;
 
 /* Purge edges and subnets of unreachable nodes. Use carefully. */
@@ -705,6 +715,9 @@ int main_loop(void) {
 	});
 	timeout_add(&periodictimer, periodic_handler, &periodictimer, &(struct timeval) {
 		0, 0
+	});
+	timeout_add(&mp_timer, mp_timer_handler, &mp_timer, &(struct timeval) {
+		0, 50000
 	});
 
 #ifndef HAVE_WINDOWS

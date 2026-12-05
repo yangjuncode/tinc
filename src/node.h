@@ -54,6 +54,7 @@ typedef struct node_t {
 	node_id_t id;                           /* unique node ID (name hash) */
 	uint32_t options;                       /* options turned on for this node */
 	uint32_t cap_confirmed_mask;            /* independently confirmed extension capabilities */
+	void *mp_state;                         /* P3 测量状态（mp_node_state_t，multipath.c 管理） */
 	int datachannel_mode;                   /* per-node DataChannel override, -1 means use global */
 	int prefer_tcp;                         /* per-node PreferTCP override, -1 means use global */
 	time_t udp_unconfirmed_since;           /* first UDP probe time while unconfirmed, 0 when confirmed/never */
