@@ -208,6 +208,155 @@ static void tls_close(transport_t *t) {
 	t->priv = NULL;
 }
 
+
+/* ---- 非拥有型 BIO：TLS 下层为 proxy 等中间层时经 transport 读写 ----
+   避免 SSL_set_fd 绕过下层已消费进缓存的尾字节（设计：wss+proxy 前置改造）。 */
+
+static transport_t *bio_lower(const BIO *bio) {
+	return BIO_get_data(bio) ? ((transport_t **)BIO_get_data(bio))[0] : NULL;
+}
+
+static int bio_tr_write(BIO *bio, const char *buf, int len) {
+	transport_t *lower = bio_lower(bio);
+
+	if(!lower || len <= 0) {
+		return -1;
+	}
+
+	BIO_clear_retry_flags(bio);
+	size_t nw = 0;
+	tr_result_t tr = transport_write(lower, buf, (size_t)len, &nw);
+
+	if(nw) {
+		return (int)nw;
+	}
+
+	if(tr == TR_WANT_WRITE) {
+		BIO_set_retry_write(bio);
+		return -1;
+	}
+
+	if(tr == TR_WANT_READ) {
+		BIO_set_retry_read(bio);
+		return -1;
+	}
+
+	return -1;      /* EOF/ERR：非重试硬错误 */
+}
+
+static int bio_tr_read(BIO *bio, char *buf, int len) {
+	transport_t *lower = bio_lower(bio);
+
+	if(!lower || len <= 0) {
+		return -1;
+	}
+
+	BIO_clear_retry_flags(bio);
+	size_t nr = 0;
+	tr_result_t tr = transport_read(lower, buf, (size_t)len, &nr);
+
+	if(nr) {
+		return (int)nr;
+	}
+
+	if(tr == TR_EOF) {
+		return 0;       /* EOF 返回 0，非重试 */
+	}
+
+	if(tr == TR_WANT_READ) {
+		BIO_set_retry_read(bio);
+		return -1;
+	}
+
+	if(tr == TR_WANT_WRITE) {
+		BIO_set_retry_write(bio);
+		return -1;
+	}
+
+	return -1;
+}
+
+static long bio_tr_ctrl(BIO *bio, int cmd, long num, void *ptr) {
+	(void)num;
+	(void)ptr;
+	transport_t *lower = bio_lower(bio);
+
+	switch(cmd) {
+	case BIO_CTRL_FLUSH:
+		if(lower && transport_flush(lower) == TR_OK) {
+			return 1;
+		}
+
+		return 0;
+
+	case BIO_CTRL_PENDING:
+	case BIO_CTRL_WPENDING:
+		/* 保守报告 0：缓存尾字节由上层链驱动交付，不在此承诺。 */
+		return 0;
+
+	default:
+		return 0;
+	}
+}
+
+static int bio_tr_new(BIO *bio) {
+	BIO_set_init(bio, 1);
+	BIO_set_data(bio, NULL);
+	return 1;
+}
+
+static int bio_tr_free(BIO *bio) {
+	/* 不拥有 lower：链释放权在 transport_free_chain，这里什么都不做。 */
+	if(!bio) {
+		return 0;
+	}
+
+	free(BIO_get_data(bio));
+	BIO_set_data(bio, NULL);
+	BIO_set_init(bio, 0);
+	return 1;
+}
+
+static BIO_METHOD *tls_transport_bio_method(void) {
+	static BIO_METHOD *meth;
+
+	if(meth) {
+		return meth;
+	}
+
+	meth = BIO_meth_new(BIO_TYPE_SOURCE_SINK, "tinc-transport");
+
+	if(!meth) {
+		return NULL;
+	}
+
+	BIO_meth_set_write(meth, bio_tr_write);
+	BIO_meth_set_read(meth, bio_tr_read);
+	BIO_meth_set_ctrl(meth, bio_tr_ctrl);
+	BIO_meth_set_create(meth, bio_tr_new);
+	BIO_meth_set_destroy(meth, bio_tr_free);
+	return meth;
+}
+
+static BIO *tls_transport_bio_new(transport_t *lower) {
+	BIO_METHOD *meth = tls_transport_bio_method();
+
+	if(!meth) {
+		return NULL;
+	}
+
+	BIO *bio = BIO_new(meth);
+
+	if(!bio) {
+		return NULL;
+	}
+
+	transport_t **slot = xzalloc(sizeof(*slot));
+	*slot = lower;
+	BIO_set_data(bio, slot);
+	return bio;
+}
+
 static const transport_ops_t tls_ops = {
 	.name = "tls",
 	.want_events = tls_want_events,
@@ -243,14 +392,23 @@ static transport_t *tls_new(transport_t *lower, SSL_CTX *ctx, bool server, bool 
 		return NULL;
 	}
 
-	/* fd 与 lower raw 相同。 */
-	transport_t *raw = lower;
+	if(transport_is_raw(lower)) {
+		/* raw 直通：fd 路径零额外拷贝。 */
+		SSL_set_fd(p->ssl, lower->fd);
+	} else {
+		/* 中间层（proxy 等）：经 transport BIO 读写，
+		   下层缓存的尾字节不会被绕过。 */
+		BIO *bio = tls_transport_bio_new(lower);
 
-	while(raw->lower) {
-		raw = raw->lower;
+		if(!bio) {
+			SSL_free(p->ssl);
+			free(p);
+			free(t);
+			return NULL;
+		}
+
+		SSL_set_bio(p->ssl, bio, bio);
 	}
-
-	SSL_set_fd(p->ssl, raw->fd);
 	SSL_set_mode(p->ssl, SSL_MODE_ENABLE_PARTIAL_WRITE | SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER);
 
 	if(server) {

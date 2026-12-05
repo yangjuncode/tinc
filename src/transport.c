@@ -86,6 +86,10 @@ static const transport_ops_t raw_ops = {
 	.close = raw_close,
 };
 
+bool transport_is_raw(const transport_t *t) {
+	return t && t->ops == &raw_ops;
+}
+
 transport_t *transport_raw_new(int fd) {
 	transport_t *t = xzalloc(sizeof(*t));
 	t->ops = &raw_ops;

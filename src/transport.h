@@ -44,6 +44,9 @@ struct transport_t {
 /* raw 层：fd 直通，无握手。fd 所有权随 close 沿链单向向下传递。 */
 transport_t *transport_raw_new(int fd);
 
+/* 判断该层是否为 raw（fd 直通）层。 */
+bool transport_is_raw(const transport_t *t);
+
 /* 释放整条链（不重复关闭已关闭的 fd）。 */
 void transport_free_chain(transport_t *t);
 
