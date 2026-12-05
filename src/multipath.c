@@ -1207,29 +1207,98 @@ void multipath_periodic(void) {
 
 		mp_node_state_t *st = mp_state_ensure(n);
 		bool active = now - st->last_data_tx_us < 2000000;
-		uint64_t probe_interval = active ? 50000 : 500000;    /* 20/s 活跃，2/s 空闲 */
 
-		if(now - st->last_probe_us >= probe_interval) {
+		/* ---- §6.4 canary 风险状态评估（探测与业务共享序号空间的安全约束）----
+		   风险输入：本地 replay-window 拒绝（10s 内）、对端新鲜 REQUIRE_SINGLE、
+		   反馈缺失/过期。任一存在则将冷却截止延长到 now+10s（至少冷却 10s）。 */
+		bool risk = false;
+
+		if(st->reorder.last_reject_us && now - st->reorder.last_reject_us < 10000000) {
+			risk = true;
+		}
+
+		if(st->peer_verdict_us && now - st->peer_verdict_us <= 1500000
+		                && st->peer_verdict == PATHCTL_REORDER_REQUIRE_SINGLE) {
+			risk = true;
+		}
+
+		if(!st->peer_verdict_us || now - st->peer_verdict_us > 1500000) {
+			risk = true;   /* 反馈缺失/过期（含冷启动）：off-path 探测保持低速 canary */
+		}
+
+		if(risk) {
+			st->risk_until_us = now + 10000000;
+		}
+
+		bool throttle = now < st->risk_until_us;
+
+		/* 主用业务路径判定：dc-first 语义下有活跃 direct 流则 TDC1 为主、UDP 为
+		   off-path；MultipathMode=udp 强制时 UDP 为主；实验门控开放时皆为在用
+		   业务路径（此时亦无风险输入，不产生限流）。 */
+		unsigned int stream_mask = datachannel_active_stream_mask(n);
+		bool udp_main = !stream_mask || multipath_mode_effective(n) == MP_MODE_UDP;
+
+		/* off-path 未完成探测计数（全节点最多 1 个；3s 未应答视为过期不占额）。 */
+		unsigned int offpath_outstanding = 0;
+
+		if(throttle) {
+			mp_path_state_t *paths[9];
+			unsigned int npaths = 0;
+
+			if(!udp_main) {
+				paths[npaths++] = &st->udp;
+			}
+
+			if(udp_main) {
+				for(int i = 0; i < 8; i++) {
+					if(stream_mask & (1u << i)) {
+						paths[npaths++] = &st->tdc1[i];
+					}
+				}
+			}
+
+			for(unsigned int pi = 0; pi < npaths; pi++) {
+				for(int k = 0; k < 64; k++) {
+					if(paths[pi]->outstanding[k].valid
+					                && now - paths[pi]->outstanding[k].tx_time_us < 3000000) {
+						offpath_outstanding++;
+					}
+				}
+			}
+		}
+
+		bool udp_offpath_limited = throttle && !udp_main;
+		uint64_t probe_interval;
+
+		if(udp_offpath_limited) {
+			probe_interval = 5000000;   /* off-path 风险限流：每路径最多 0.2/s */
+		} else {
+			probe_interval = active ? 50000 : 500000;    /* 20/s 活跃，2/s 空闲 */
+		}
+
+		if(now - st->last_probe_us >= probe_interval
+		                && (!udp_offpath_limited || !offpath_outstanding)) {
 			st->last_probe_us = now;
 			mp_send_ping(n, &st->udp);
 		}
 
 		/* TDC1 流探测：活跃流每路 2/s（设计 §6.2：TCP 路径 2 次/秒）。
-		   §6.4 canary 约束：实验模式且反馈门槛关闭（缺失/过期/非 OK）时，
-		   off-path 探测降至每路最多 0.2/s（5s 间隔），避免无序跨路径探测
-		   本身制造 replay-window 风险。 */
-		bool experimental = multipath_mode_effective(n) == MP_MODE_ADAPTIVE
-		                    || multipath_mode_effective(n) == MP_MODE_REDUNDANT;
-		bool gate_open = mp_reorder_allows_experimental(n);
-		uint64_t tcp_interval = (experimental && !gate_open) ? 5000000 : 500000;
+		   off-path（UDP 为主用且存在活跃流）且风险冷却中时降速 0.2/s
+		   并受单未完成约束。 */
+		bool tcp_offpath_limited = throttle && udp_main && stream_mask;
+		uint64_t tcp_interval = tcp_offpath_limited ? 5000000 : 500000;
 
-		if(now - st->last_probe_tcp_us >= tcp_interval) {
+		if(now - st->last_probe_tcp_us >= tcp_interval
+		                && (!tcp_offpath_limited || !offpath_outstanding)) {
 			st->last_probe_tcp_us = now;
-			unsigned int mask = datachannel_active_stream_mask(n);
 
 			for(int i = 0; i < 8; i++) {
-				if(mask & (1u << i)) {
+				if(stream_mask & (1u << i)) {
 					mp_send_ping(n, &st->tdc1[i]);
+
+					if(tcp_offpath_limited) {
+						break;   /* 单未完成约束：每轮至多发出一个 off-path 探测 */
+					}
 				}
 			}
 		}

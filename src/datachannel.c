@@ -1920,6 +1920,16 @@ bool datachannel_send_datagram_stream(node_t *to, node_t *from, const void *data
 		return false;
 	}
 
+	/* 与常规入口相同的硬准入：应用层队列上限 + 目标排队延迟（审查修复——
+	   定路/调度/冗余发送不得绕过队列控制契约）。 */
+	size_t queued = dc->outbuf.len - dc->outbuf.offset;
+
+	if(!tdc1_queue_data_frame(queued, payload_len, datachannel_queue_bytes)
+	                || !dc_delay_admit(dc, queued, payload_len + 3)) {
+		dc->tx_drops++;
+		return true;   /* 尾丢弃语义对齐常规入口：已"接受"但不再入队 */
+	}
+
 	uint8_t header[3] = {(uint8_t)(payload_len >> 8), (uint8_t)payload_len, TDC1_FRAME_DATA};
 	buffer_add(&dc->outbuf, (const char *)header, sizeof(header));
 	memcpy(buffer_prepare(&dc->outbuf, (uint32_t)sizeof(node_id_t)), &to->id, sizeof(node_id_t));

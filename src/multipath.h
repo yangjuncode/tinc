@@ -111,6 +111,7 @@ typedef struct mp_node_state_t {
 	uint64_t last_probe_tcp_us;
 	uint64_t last_report_us;
 	uint64_t last_data_tx_us;       /* 活跃判定：近 2s 有数据发送 */
+	uint64_t risk_until_us;         /* §6.4 canary 风险冷却截止：off-path 探测限流 */
 	mp_reorder_observer_t reorder;  /* 入向重排观测（本节点接收自该 peer 的方向） */
 
 	/* §6.4 逐包调度状态（实验 adaptive/redundant）。 */
