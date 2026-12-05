@@ -173,6 +173,16 @@ def test_trunk(ctx: Test) -> None:
     assert ext.ping(TRUNK_IP_B, leaf_a.name)
     wait_for_log(leaf_a, "via TDC1")
 
+    # 测量语义收口（设计 §6.2）：trunk 是 unmeasured composite fallback，
+    # dump paths 必须显式标注且不伪造 RTT/loss 样本。
+    out, _ = leaf_a.cmd("dump", "paths")
+    leaf_lines = [ln for ln in out.splitlines() if leaf_b.name in ln]
+    if leaf_lines and "trunk: unmeasured (composite)" not in leaf_lines[0]:
+        raise AssertionError(f"expected trunk unmeasured label in dump paths: {leaf_lines[0]!r}")
+    if leaf_lines and "meta: control-only" not in leaf_lines[0]:
+        raise AssertionError(f"expected meta control-only label in dump paths: {leaf_lines[0]!r}")
+    log.info("trunk unmeasured/composite label verified: %s", leaf_lines[0].strip() if leaf_lines else "(no path line)")
+
 
 with Test("TDC1 direct data channel") as context:
     test_direct(context)

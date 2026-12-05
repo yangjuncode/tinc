@@ -237,6 +237,16 @@ void mp_handle_ping(node_t *from, uint8_t path_id, uint16_t seq, uint64_t tx_tim
 		return;
 	}
 
+	/* 保留/未测量 ID（meta=10、未来 composite 11..126）不回 PONG：
+	   本版本不实现这些路径语义，回显等于默认承认其测量有效性。
+	   mp_state_ensure 尚未调用时手工构造最小 state 用于查表——
+	   无状态节点本来就不该回。 */
+	mp_node_state_t *st_chk = mp_state(from);
+
+	if(!st_chk || !mp_path_by_id(st_chk, path_id)) {
+		return;
+	}
+
 	/* 已认证新 PING 计入到达通道 rx_probe（在 receive 分发处统一记账），
 	   此处同步回复 PONG：echo_time 逐字节复制，hold 为收发到发送的单调差。 */
 	uint64_t recv_us = mp_now_us();
@@ -1364,6 +1374,17 @@ int mp_dump_path(node_t *n, char *buf, int buflen) {
 		                " | tdc1-s%d path_id=%u tx_probe=%u rtt=%.1fms loss4s=%s%.1f%%",
 		                i, tp->path_id, tp->tx_probe, tp->srtt_us / 1000.0,
 		                tp->loss_4s_valid ? "" : "n/a:", tp->loss_4s * 100);
+	}
+
+	/* 语义边界标注（设计 §6.2 收口）：trunk 复合路径与 meta 控制面均不参与
+	   PATH 测量/权重竞争；有活跃 trunk 时显式提示其承载业务但未测量，
+	   避免用户把"无 trunk 测量行"误读为异常。 */
+	if(datachannel_node_has_trunk(n) && len < buflen - 60) {
+		len += snprintf(buf + len, (size_t)(buflen - len), " | trunk: unmeasured (composite)");
+	}
+
+	if(len < buflen - 40) {
+		len += snprintf(buf + len, (size_t)(buflen - len), " | meta: control-only");
 	}
 
 	return len;

@@ -166,7 +166,20 @@ PATH leaf2 udp-direct path_id=0 tx_probe=41 rtt=0.3ms loss1s=0.0% loss4s=0.0% ra
 
 字段：`PATH <对端> <路径类型> path_id tx_probe（单向探测发送计数）rtt（平滑RTT）
 loss1s/loss4s（1s/4s 双尺度滑窗丢包率，样本不足时前缀 `n/a:`，设计上的保守口径）
-rate（对端报告的业务速率）rx_epoch（接收 epoch，通道重连后递增）`。
+rate（对端报告的业务速率）rx_epoch（接收 epoch，通道重连后递增）`
+limit（AIMD 速率限制状态与值）degraded（UDP 降级标记）verdict（对端 REORDER 判级）。
+
+行尾的两个语义标注不是测量值：
+
+- `trunk: unmeasured (composite)`——本端存在经中心中继到该对端的活跃 Trunk 通道。
+  **Trunk 不参与路径测量**：它是端到端复合路径（A→center→B），RTT 混合两段链路与中继
+  队列、丢包点不可归因，与 direct 链路质量不可比，因此作为未测量兜底路径照常承载业务，
+  但不会出现在 `tdc1-sN` 测量行中，也不参与实验调度的权重竞争。
+- `meta: control-only`——meta TCP 是控制面（认证/密钥/PATH_REPORT 本身经此传输），
+  同样不作为可调度测量路径；控制面 RTT 由 meta 保活独立维护。
+
+换言之：**测量覆盖 = UDP direct + TDC1 direct stream**；Trunk 与 meta 是语义边界明确的
+非测量路径，这是设计决定而非缺失。
 
 ### 3.3 日志诊断
 

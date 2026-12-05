@@ -1969,6 +1969,34 @@ size_t datachannel_stream_queued(node_t *peer, unsigned int stream_idx) {
 }
 
 /* P3 测量 adapter：peer 方向活跃 direct 流位掩码（bit i = stream i）。 */
+/* peer 方向是否可能存在 trunk 承载的业务（对齐 dc_find_path 兜底语义）：
+   trunk-server 通道按最终 peer 匹配；trunk-client 是通向中心的通用管道，
+   任何 peer 的流量在 direct 不可用时都可能经其转发。
+   用于 dump paths 标注 unmeasured composite——trunk 不参与 PATH 测量（设计 §6.2 收口）。 */
+bool datachannel_node_has_trunk(node_t *peer) {
+	if(!peer || !datachannel_list) {
+		return false;
+	}
+
+	bool any_trunk_client = false;
+
+	for list_each(datachannel_t, dc, datachannel_list) {
+		if(dc->state != DC_ACTIVE || dc->close_pending) {
+			continue;
+		}
+
+		if(dc->role == DC_ROLE_TRUNK_SERVER && dc->peer == peer) {
+			return true;
+		}
+
+		if(dc->role == DC_ROLE_TRUNK_CLIENT) {
+			any_trunk_client = true;
+		}
+	}
+
+	return any_trunk_client;
+}
+
 unsigned int datachannel_active_stream_mask(node_t *peer) {
 	unsigned int mask = 0;
 

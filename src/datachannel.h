@@ -67,6 +67,7 @@ extern bool datachannel_has_active_path(node_t *to);
 extern uint64_t datachannel_probe_floor_value(void);
 extern size_t datachannel_stream_queued(struct node_t *peer, unsigned int stream_idx);
 extern unsigned int datachannel_active_stream_mask(struct node_t *peer);
+extern bool datachannel_node_has_trunk(struct node_t *peer);
 extern bool datachannel_send_datagram_stream(struct node_t *to, struct node_t *from, const void *data, size_t len, unsigned int stream_idx);
 extern bool datachannel_send_datagram(node_t *to, node_t *from, const void *data, size_t len);
 extern bool datachannel_adopt_punched(node_t *peer, uint64_t session_id, unsigned int stream_idx, int fd);

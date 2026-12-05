@@ -695,6 +695,8 @@ DNS 与 failover 规则：`endpoint_resolve()` 必须保留所有 A/AAAA 结果�
 
 **`path_id` 与 `rx_epoch` 规则**：
 1. **单向发送方分配 `path_id`**：发送方 A 为自己到 B 的每条出向路径分配唯一 8 位 `path_id`（`0 = UDP direct`，`1 = UDP relay`，`2..9 = DC stream 0..7`，`10 = meta`）。
+
+   **实现范围收口（当前版本）**：`2..9` 仅指 **TDC1 direct** stream；`10 = meta` 为保留/control-only——meta 到达标记为该值以防污染 UDP 统计，但不发 probe、不参与 §6.4 权重竞争；`11..126` 保留给未来动态 composite 路径。**Trunk（A→center→B）不测量**：它是端到端复合路径，RTT 混合两段链路+中继队列+中心转发处理，丢包点不可归因（端点应用队列、A→center、center relay queue、center→B 任一），与 direct 链路质量不可比；且 path_id 与物理 stream ID 命名空间不同，复用 2..9 会把 direct 与 trunk 统计合并污染。当前版本 Trunk 作为 unmeasured fallback 照常承载业务（dc-first 兜底），`dump paths` 显式标注 `trunk: unmeasured (composite)` / `meta: control-only`，不伪造 RTT/loss。保留 ID 的 PATH_PING 不回 PONG、不产生状态。未来若实施 composite 测量，需引入独立的动态 ID 分配、route descriptor、remote ID 绑定与 correlated bottleneck group，作为独立子能力协商。
 2. **严格单向 Probe 口径（不混入 `PATH_PONG`）**：
    - A **仅在发送 `PATH_PING` 时**（通过 `send_ctx_t.mode = SEND_MODE_PIN_PATH, is_ping = true`）递增该路径的 `tx_probe`；发送 `PATH_PONG` 时 `is_ping = false`，**绝不递增 `tx_probe`**；
    - B **仅在收到 `PATH_PING` 时**（通过 `current_recv_ctx` 定位到达通道 `ch`）递增 `ch->rx_probe` 并绑定 `ch->remote_tx_path_id = ping.path_id`；收到 `PATH_PONG` **绝不递增 `rx_probe`**；

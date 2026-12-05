@@ -77,6 +77,9 @@ tests = {
   'transport_proxy': {
     'code': 'test_transport_proxy.c',
   },
+  'multipath_negative': {
+    'code': 'test_multipath_negative.c',
+  },
   'utils': {
     'code': 'test_utils.c',
   },

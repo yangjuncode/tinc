@@ -11,7 +11,15 @@
 
 struct node_t;
 
-/* path_id 命名空间（设计 §6.2）：0=UDP direct，1=UDP relay，2..9=TDC1 stream，10=meta。 */
+/* path_id 命名空间（设计 §6.2）：
+   0 = UDP direct，1 = UDP relay，2..9 = TDC1 direct stream 0..7。
+   10 = meta：保留/control-only——meta 到达会被标记为该值以防污染 UDP 统计，
+   但它不是可调度测量路径：mp_path_by_id()/mp_rx_by_id() 对其返回 NULL，
+   不发送 probe、不参与 §6.4 权重竞争。控制面 RTT 由 meta PING/PONG 保活独立维护。
+   11..126 保留给未来动态分配的 composite 路径（如 Trunk A→center→B）：
+   当前版本不接受、不发送、不入表。Trunk 是端到端复合路径，其 RTT/丢包
+   混合两条链路与中继队列，不能与 direct 链路同层比较，故本期作为
+   unmeasured fallback 承载业务，不做 PATH_PING 测量（设计 §6.2 收口决定）。 */
 #define MP_PATH_UDP_DIRECT 0
 #define MP_PATH_UDP_RELAY 1
 #define MP_PATH_TDC1_BASE 2
