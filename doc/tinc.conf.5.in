@@ -182,6 +182,31 @@ and have disabled
 .Nm tinc
 won't try to connect to other daemons at all,
 and will instead just listen for incoming connections.
+.It Va DataChannel Li = yes | no | auto Pq auto
+Enables independent TCP data channels (TDC1) that carry VPN payloads separately
+from the meta connection.
+With
+.Li yes ,
+direct data channels are preferred;
+with
+.Li auto ,
+data channels are only maintained as Trunk connections to
+.Va ConnectTo
+peers or when explicitly required.
+.It Va DataChannelRelay Li = yes | no Pq yes
+Whether this node accepts incoming Trunk data channels and relays frames between leaf nodes.
+Disabled automatically when
+.Va TunnelServer
+is enabled.
+.It Va DataChannelAllowTransit Li = yes | no Pq no
+Whether Trunk relay forwarding through three or more hops is allowed.
+.It Va DataChannelQueueLimit Li = Ar bytes Pq 256K
+Application-level send queue limit per data channel; excess frames are tail-dropped.
+.It Va DataChannelStreams Li = Ar count Pq 1
+Number of parallel data channel streams to maintain per peer, from 1 to 8.
+Parallel streams use independent local ephemeral ports.
+For NAT3-to-NAT3 simultaneous open only a single direct stream is supported;
+extra streams use the center Trunk path.
 .It Va DecrementTTL Li = yes | no Po no Pc Bq experimental
 When enabled,
 .Nm tinc
@@ -425,6 +450,30 @@ This mode is almost the same as the switch mode, but instead
 every packet will be broadcast to the other daemons
 while no routing table is managed.
 .El
+.It Va Multipath Li = yes | no Pq yes
+Enables the path measurement prototype: unidirectional PATH_PING probes,
+RTT estimation, loss statistics and PATH_REPORT exchange with capable peers.
+This is measurement only; it does not by itself change packet scheduling.
+.It Va MultipathMode Li = single | adaptive | udp | tcp | redundant Pq single
+Path selection policy.
+.Li single
+uses one path at a time (production default).
+.Li udp
+forces traffic onto the direct UDP path and never uses data channels.
+.Li tcp
+prefers TCP data channels, compatible with
+.Li PreferTCP Li = yes .
+.Li adaptive
+and
+.Li redundant
+are experimental prototypes: until reorder feedback (PATH_REORDER) is implemented
+they safely degrade to
+.Li single
+with a warning.
+.It Va MultipathRedundant Li = off | small Pq off
+Scope of redundant duplicate sending; only effective with
+.Li MultipathMode Li = redundant
+once the experimental mode is enabled.
 .It Va Name Li = Ar name Bq required
 This is the name which identifies this tinc daemon.
 It must be unique for the virtual private network this daemon will connect to.
@@ -450,6 +499,10 @@ The number of seconds to wait for a response to pings or to allow meta
 connections to block. If the other end doesn't respond within this time,
 the connection is terminated,
 and the others will be notified of this.
+.It Va PreferTCP Li = yes | no Pq no
+When enabled and a data channel to the peer is active, prefer the TCP data
+channel over UDP even when UDP connectivity appears working.
+Can be overridden per node in host configuration files.
 .It Va PriorityInheritance Li = yes | no Po no Pc Bq experimental
 When this option is enabled the value of the TOS field of tunneled IPv4 packets
 will be inherited by the UDP packets that are sent out.
@@ -495,6 +548,14 @@ and
 .Ev REMOTEPORT
 are available.
 .El
+.It Va PunchTimeout Li = Ar seconds Pq 10
+Total duration of a single TCP hole punching session.
+.It Va PunchConnectTimeout Li = Ar seconds Pq 1
+Maximum time to wait for each individual non-blocking connect() attempt.
+.It Va PunchRetryInterval Li = Ar milliseconds Pq 200
+Interval between simultaneous connect retries, with plus/minus 50ms jitter.
+.It Va PunchMaxConcurrent Li = Ar count Pq 4
+Maximum number of concurrent hole punching sessions.
 .It Va ReplayWindow Li = Ar bytes Pq 32
 This is the size of the replay tracking window for each remote node, in bytes.
 The window is a bitfield which tracks 1 packet per bit, so for example
@@ -551,6 +612,24 @@ present in the host config files in the local
 .Pa @sysconfdir@/tinc/ Ns Ar NETNAME Ns Pa /hosts/
 directory. Subnets learned via connections to other nodes and which are not
 present in the local host config files are ignored.
+.It Va TCPCongestion Li = Ar algorithm
+TCP congestion control algorithm for data channels, e.g.\&
+.Qq bbr
+(Linux only). System default when unset.
+.It Va TCPHolePunch Li = no | yes | always Pq yes
+Controls TCP hole punching:
+.Li yes
+punches on demand when UDP stays unconfirmed or
+.Va PreferTCP
+is active;
+.Li always
+proactively maintains punched direct channels.
+.It Va TCPKeepAlive Li = yes | no Pq yes
+Enables system TCP keepalive (30s/10s) on data channel sockets.
+.It Va TLSCertFile Li = Ar filename
+.It Va TLSKeyFile Li = Ar filename
+Certificate and private key used when accepting TLS (wss://) connections on the
+listening port. Both must be set to enable server-side TLS.
 .It Va TunnelServer Li = yes | no Po no Pc Bq experimental
 When this option is enabled tinc will no longer forward information between other tinc daemons,
 and will only allow connections with nodes for which host config files are present in the local
@@ -593,6 +672,24 @@ tinc uses might not be well-hardened with regard to malicious UPnP replies.
 The amount of time to wait for replies when probing the local network for UPnP devices.
 .It Va UPnPRefreshPeriod Li = Ar seconds Pq 60
 How often tinc will re-add the port mapping, in case it gets reset on the UPnP device. This also controls the duration of the port mapping itself, which will be set to twice that duration.
+.It Va WebSocket Li = yes | no Pq yes
+Whether to accept WebSocket upgrade requests on the listening port.
+Same-port sniffing allows meta protocol, TLS and TDC1 data channels to share
+one TCP port.
+.It Va WebSocketPath Li = Ar path Pq /
+The HTTP path expected in WebSocket upgrade requests.
+.It Va WebSocketPingInterval Li = Ar seconds Pq 25
+Interval for WebSocket-level ping frames; 0 disables them.
+.It Va WebSocketCAFile Li = Ar filename
+CA certificate bundle used to verify wss:// peers when this daemon dials out.
+May be overridden per host.
+.It Va WebSocketInsecure Li = yes | no Pq no
+Debugging only: disables certificate chain and hostname verification for
+outgoing wss:// connections. A prominent warning is logged when active.
+.It Va WebSocketHost Li = Ar hostname
+Host header value for outgoing WebSocket upgrades; may be overridden per host.
+.It Va WebSocketHeader Li = Ar header
+Additional HTTP header for outgoing WebSocket upgrades; may be given multiple times.
 .El
 .Sh HOST CONFIGURATION FILES
 The host configuration files contain all information needed
@@ -632,6 +729,13 @@ Fragmentation Needed or Packet too Big messages are dropped by firewalls.
 This option sets the level of compression used for UDP packets.
 Possible values are 0 (off), 1 (fast zlib) and any integer up to 9 (best zlib),
 10 (fast lzo), 11 (best lzo), and 12 (lz4).
+.It Va DataChannel Li = yes | no | auto
+Per-node override of the data channel policy.
+.It Va DataChannelStreams Li = Ar count
+Per-node override of the parallel stream count (1-8).
+.It Va DataChannelVia Li = yes | no Pq no
+Marks this node as a trusted relay center: data channels to it are always
+established as Trunk connections.
 .It Va Digest Li = Ar digest Pq sha1
 The digest algorithm used to authenticate UDP packets.
 Any digest supported by LibreSSL or OpenSSL is recognised.
@@ -658,6 +762,18 @@ When this option is enabled, tinc will try to discover the path MTU to this node
 After the path MTU has been discovered, it will be enforced on the VPN.
 .It Va MTUInfoInterval Li = Ar seconds Pq 5
 The minimum amount of time between sending periodic updates about relay path MTU. Useful for quickly determining MTU to indirect nodes.
+.It Va MultipathMode Li = single | adaptive | udp | tcp | redundant
+Per-node override of the path selection policy.
+.It Va PreferTCP Li = yes | no
+Per-node override of TCP data channel preference.
+.It Va WebSocketCAFile Li = Ar filename
+CA certificate bundle used to verify this peer when dialing wss:// connections to it.
+.It Va WebSocketHeader Li = Ar header
+Additional HTTP header for WebSocket upgrades to this peer; may be given multiple times.
+.It Va WebSocketHost Li = Ar hostname
+Host header value for WebSocket upgrades to this peer.
+.It Va WebSocketInsecure Li = yes | no Pq no
+Debugging only: disable certificate verification for wss:// connections to this peer.
 .It Va Port Li = Ar port Pq 655
 The port number on which this tinc daemon is listening for incoming connections,
 which is used if no port number is specified in an
