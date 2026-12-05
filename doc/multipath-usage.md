@@ -76,6 +76,31 @@ WebSocketTrustProxy = 127.0.0.0/8
 - 采信后日志中的对端地址显示为 XFF 最左条目（真实客户端），便于诊断。
 - 注意：该选项**仅影响日志观测**。经反代的连接不会参与 TCP 打洞地址观测（`TCP_ADDR_INFO` 对 ws 连接本就保守禁用），不存在候·选地址污染风险。
 
+### 2.6 出站代理（HTTP CONNECT / SOCKS5）+ WebSocket 组合
+
+所有出站连接（meta 与派生 TDC1 数据通道）的传输层按统一顺序组合：
+
+```
+WebSocket -> TLS(仅 wss) -> Proxy(可选) -> raw TCP
+```
+
+代理协商（CONNECT/SOCKS 握手）在传输层独立完成，**任何协议字节（meta/TDC1 前导）在链路就绪前不会发出**——这保证了经代理时不会泄露 tinc 协议特征。
+
+```ini
+# tinc.conf（客户端）
+Proxy = socks5 127.0.0.1 1080 user pass    # 或 http / socks4
+# hosts/server
+Address = wss://vpn.example.com            # CONNECT 目标即 ws 端点
+```
+
+行为要点：
+
+- `Proxy` 与 `ws://`/`wss://` 地址自由组合；CONNECT/SOCKS 目标就是 WebSocket 端点。
+- TDC1 派生数据通道与 meta 走完全相同的链——代理环境下数据通道不会"绕过代理直连"导致失败。
+- `exec` 类型代理是进程管道、无法复制到多条通道：**仅 meta 使用 exec 代理**，数据通道回退直连或 Trunk（日志有明确提示）。
+- `socks4a` 被显式拒绝：tinc 在拨号前已本地解析目标主机名，socks4a 与 socks4 无区别。
+- socks5 支持匿名与用户名/密码认证；有凭据时**不允许降级**到匿名协商。
+
 ## 3. 观测与查询命令
 
 ### 3.1 如何确认 TCP 打洞成功？

@@ -569,6 +569,23 @@ and
 .Ev REMOTEPORT
 are available.
 .El
+.Pp
+Proxy negotiation is performed by the transport layer before any protocol
+bytes are emitted, and composes with WebSocket endpoints: for
+.Li ws:// No or Li wss://
+addresses the full chain is WebSocket over TLS (wss only) over proxy over raw TCP,
+i.e. the CONNECT/SOCKS target is the WebSocket endpoint.
+This applies equally to meta connections and derived TDC1 data channels.
+Note that
+.Li exec
+type proxies cannot be replicated for additional derived data channels
+and are only used for meta connections; data channels then fall back to
+direct or trunk paths.
+The
+.Li socks4a
+type is rejected: since tinc resolves target hostnames locally before
+connecting, it would be indistinguishable from
+.Li socks4 .
 .It Va PunchTimeout Li = Ar seconds Pq 10
 Total duration of a single TCP hole punching session.
 .It Va PunchConnectTimeout Li = Ar seconds Pq 1
